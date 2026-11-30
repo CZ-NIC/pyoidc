@@ -212,6 +212,9 @@ class Consumer(Client):
         :param sid: Session identifier
         """
         for key, val in self.sdb[sid].items():
+            if key == "code_verifiers":
+                self._update_code_verifier(sid, val)
+                continue
             setattr(self, key, val)
 
     def _backup(self, sid):
@@ -330,6 +333,7 @@ class Consumer(Client):
         if resp.type() == "AuthorizationResponse":
             # Go get the access token
             resp = self.do_access_token_request(state=state)
+            self._drop_saved_code_verifier(self.sdb, state)
 
         return resp
 

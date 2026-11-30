@@ -1060,7 +1060,9 @@ class Client(PBase):
             code_verifier,
         )
 
-    def add_pkce_to_authorization_request(self, state, request_args=None):
+    def add_pkce_to_authorization_request(
+        self, state: str, request_args: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Add a PKCE code challenge to the authorization request arguments, if configured.
 
         PKCE is on when ``config["code_challenge"]`` is set to anything but ``None`` or ``False``
@@ -1081,7 +1083,7 @@ class Client(PBase):
         self.code_verifiers[state] = code_verifier
         return request_args
 
-    def _update_code_verifier(self, state, saved):
+    def _update_code_verifier(self, state: str, saved: Any) -> None:
         """Take over the code verifier for a state from a saved copy of ``code_verifiers``.
 
         The Consumers use this when they pick up a session from their session database.
@@ -1094,6 +1096,30 @@ class Client(PBase):
             return
         if state in saved and state not in self.code_verifiers:
             self.code_verifiers[state] = saved[state]
+
+    def _drop_saved_code_verifier(self, sdb: Any, state: str) -> None:
+        """Remove the code verifier for a state from the saved session, once it has been used up.
+
+        The Consumers use this after a successful token response, so that the verifier does not stay in the
+        session database. A verifier still kept in ``code_verifiers`` (after an error response) is left alone.
+
+        :param sdb: The session database of the Consumer.
+        :param state: The state of the authorization request.
+        """
+        if state in self.code_verifiers:
+            return
+        try:
+            saved = sdb[state]
+        except KeyError:
+            return
+        verifiers = saved.get("code_verifiers")
+        if not isinstance(verifiers, dict) or state not in verifiers:
+            return
+        remaining = {key: val for key, val in verifiers.items() if key != state}
+        saved = {key: val for key, val in saved.items() if key != "code_verifiers"}
+        if remaining:
+            saved["code_verifiers"] = remaining
+        sdb[state] = saved
 
     def handle_provider_config(
         self,

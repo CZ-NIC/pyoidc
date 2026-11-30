@@ -1,5 +1,6 @@
 """PKCE (RFC 7636) with the Consumer classes: begin() sends the code_challenge, complete() the code_verifier."""
 
+import copy
 import hashlib
 from urllib.parse import parse_qs, urlparse
 
@@ -20,6 +21,25 @@ SERVER_INFO = {
     "token_endpoint": TOKEN_ENDPOINT,
 }
 PKCE_CONFIG = {"code_challenge": {"method": "S256", "length": 64}}
+
+
+class CopyingSessionBackend(DictSessionBackend):
+    """Store a copy of the code verifiers, as a real session database serialises what it saves."""
+
+    def __setitem__(self, key, value):
+        if isinstance(value, dict) and "code_verifiers" in value:
+            value = {**value, "code_verifiers": copy.deepcopy(value["code_verifiers"])}
+        self.storage[key] = value
+
+
+def _saved_verifiers(session_db):
+    """The code verifiers of all saved sessions, as (session key, state) pairs."""
+    return [
+        (key, state)
+        for key, session in session_db.storage.items()
+        if isinstance(session, dict)
+        for state in session.get("code_verifiers", {})
+    ]
 
 
 def _s256(verifier):
@@ -157,3 +177,40 @@ def test_no_pkce_without_configuration(flow_cls):
 
     assert "code_challenge" not in _query(location)
     assert "code_verifier" not in token_request
+
+
+def test_session_saves_only_its_own_verifier(flow):
+    session_db = CopyingSessionBackend()
+    consumer = flow.consumer(session_db)
+    first, _ = flow.begin(consumer)
+    second, _ = flow.begin(consumer)
+
+    saved = _saved_verifiers(session_db)
+    assert sorted(saved) == sorted([(first, first), (second, second)])
+
+
+def test_verifier_removed_from_session_after_complete(flow):
+    session_db = CopyingSessionBackend()
+    consumer = flow.consumer(session_db)
+    state, _ = flow.begin(consumer)
+    assert _saved_verifiers(session_db)
+
+    with responses.RequestsMock() as rsps:
+        _add_token_response(rsps, state)
+        flow.complete(consumer, state)
+
+    assert _saved_verifiers(session_db) == []
+
+
+def test_verifier_removed_from_session_after_complete_with_session_state():
+    session_db = CopyingSessionBackend()
+    flow = OicFlow(PKCE_CONFIG)
+    consumer = flow.consumer(session_db)
+    state, _ = flow.begin(consumer)
+    consumer.parse_authz(query="code=code&state={}".format(state))
+
+    with responses.RequestsMock() as rsps:
+        _add_token_response(rsps, state)
+        consumer.complete(state, session_state="session_1")
+
+    assert _saved_verifiers(session_db) == []
