@@ -50,7 +50,6 @@ from oic.utils.http_util import (
     Created,
     Response,
     SeeOther,
-    Unauthorized,
 )
 from oic.utils.jwt import JWT
 from oic.utils.keyio import KEYS, KeyBundle, KeyJar, dump_jwks, key_export
@@ -1582,15 +1581,15 @@ class Provider(AProvider):
         _info = parse_qs(request)
         cid = _info.get("client_id")
         if cid is None:
-            return Unauthorized()
+            return self.invalid_token_response(error=None)
         client_id = cid[0]
 
         cdb_entry = self.cdb.get(client_id)
         if cdb_entry is None:
-            return Unauthorized()
+            return self.invalid_token_response()
         reg_token = cdb_entry.get("registration_access_token", "")
         if not safe_str_cmp(reg_token, token):
-            return Unauthorized()
+            return self.invalid_token_response()
 
         logger.debug("Client '%s' reads client info", client_id)
         response_cls = self.server.message_factory.get_response_type("registration_endpoint")

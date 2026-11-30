@@ -430,6 +430,7 @@ class TestProvider:
         )
         resp = self.provider.introspection_endpoint(request=req.to_urlencoded())
         assert resp.status_code == 401
+        assert ("WWW-Authenticate", 'Basic realm="https://example.com/as", charset="UTF-8"') in resp.headers
         ti_resp = TokenIntrospectionResponse().deserialize(resp.message, "json")
         assert ti_resp["error"] == "invalid_client"
 

@@ -1921,6 +1921,8 @@ class TestProvider:
     def test_read_registration_missing_clientid(self):
         resp = self.provider.read_registration("Bearer wrong string", "request")
         assert resp.status_code == 401
+        assert resp.headers[0][0] == "WWW-Authenticate"
+        assert "error=" not in resp.headers[0][1]
 
     def test_read_registration_wrong_cid(self):
         rr = RegistrationRequest(
@@ -1953,6 +1955,8 @@ class TestProvider:
         resp = self.provider.read_registration(authn, query)
 
         assert resp.status_code == 401
+        assert resp.headers[0][0] == "WWW-Authenticate"
+        assert resp.headers[0][1].startswith("Bearer realm=") and resp.headers[0][1].endswith('error="invalid_token"')
 
     def test_key_rollover(self):
         provider2 = Provider("FOOP", {}, {}, None, None, None, None, None)

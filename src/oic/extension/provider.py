@@ -23,7 +23,7 @@ from oic.oic import PREFERENCE2PROVIDER
 from oic.oic.provider import RegistrationEndpoint, secret
 from oic.utils import restrict
 from oic.utils.authn.client import AuthnFailure, UnknownAuthnMethod, get_client_id, valid_client_info
-from oic.utils.http_util import OAUTH2_NOCACHE_HEADERS, BadRequest, Forbidden, NoContent, Response, Unauthorized
+from oic.utils.http_util import OAUTH2_NOCACHE_HEADERS, BadRequest, Forbidden, NoContent, Response
 from oic.utils.keyio import KeyBundle, KeyJar
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed, AuthnEvent
@@ -426,7 +426,7 @@ class Provider(provider.Provider):
             try:
                 self.verify_client(kwargs["environ"], _request, self.authn_at_registration)
             except (AuthnFailure, UnknownAssertionType):
-                return Unauthorized()
+                return self.invalid_token_response()
 
         client_restrictions = {}  # type: ignore
         if "parsed_software_statement" in _request:
@@ -460,13 +460,13 @@ class Provider(provider.Provider):
             return BadRequest("Missing query component")
 
         if _id not in self.cdb:
-            return Unauthorized()
+            return self.invalid_token_response()
 
         # authenticated client
         try:
             self.verify_client(kwargs["environ"], kwargs["request"], "bearer_header", client_id=_id)
         except (AuthnFailure, UnknownAssertionType):
-            return Unauthorized()
+            return self.invalid_token_response()
 
         if method == "GET":
             return self.client_info(_id)
@@ -496,7 +496,7 @@ class Provider(provider.Provider):
             try:
                 del self.cdb[_id]
             except KeyError:
-                return Unauthorized()
+                return self.invalid_token_response()
             else:
                 return NoContent()
 
@@ -670,8 +670,7 @@ class Provider(provider.Provider):
         except (FailedAuthentication, AuthnFailure) as err:
             # RFC 6749, section 5.2 (referenced by RFC 7009 and RFC 7662): client authentication failed
             logger.error("%s", err)
-            error = TokenErrorResponse(error="invalid_client", error_description="{}".format(err))
-            return Unauthorized(error.to_json(), content="application/json")
+            return self.invalid_client_response(err)
 
         logger.debug("%s: %s requesting %s", endpoint, client_id, req.to_dict())
 

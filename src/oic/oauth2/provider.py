@@ -922,6 +922,28 @@ class Provider:
         """Not implemented here."""
         return None
 
+    def invalid_token_response(self, error="invalid_token"):
+        """Build the 401 response for a missing or wrong registration access token.
+
+        RFC 6750, section 3: a 401 carries a `WWW-Authenticate: Bearer` challenge; `error` is left out (None) when
+        the request lacked any credentials.
+        """
+        challenge = 'Bearer realm="{}"'.format(self.baseurl or "token")
+        if error:
+            challenge += ', error="{}"'.format(error)
+        return Unauthorized(headers=[("WWW-Authenticate", challenge)])
+
+    def invalid_client_response(self, err):
+        """Build the 401 response for failed client authentication.
+
+        RFC 6749, section 5.2: the response MUST carry a `WWW-Authenticate` header when the client used the
+        `Authorization` header. Basic is the only scheme used there, so it is always offered (RFC 7235 asks for a
+        challenge on every 401).
+        """
+        error = TokenErrorResponse(error="invalid_client", error_description="{}".format(err))
+        challenge = ("WWW-Authenticate", 'Basic realm="{}", charset="UTF-8"'.format(self.baseurl or "token"))
+        return Unauthorized(error.to_json(), content="application/json", headers=[challenge])
+
     def token_endpoint(self, request="", authn="", dtype="urlencoded", **kwargs):
         """Provide clients with access tokens.
 
@@ -940,8 +962,7 @@ class Provider:
         except (FailedAuthentication, AuthnFailure) as err:
             # RFC 6749, section 5.2: client authentication failed
             logger.error("%s", err)
-            error = TokenErrorResponse(error="invalid_client", error_description="{}".format(err))
-            return Unauthorized(error.to_json(), content="application/json")
+            return self.invalid_client_response(err)
 
         logger.debug("AccessTokenRequest: %s", sanitize(areq))
 

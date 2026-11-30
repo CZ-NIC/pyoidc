@@ -466,6 +466,7 @@ class TestProvider:
         assert _eq(atr.keys(), ["error_description", "error"])
         # RFC 6749, section 5.2: failed client authentication is invalid_client
         assert resp.status_code == 401
+        assert ("WWW-Authenticate", 'Basic realm="https://example.com/as", charset="UTF-8"') in resp.headers
         assert atr["error"] == "invalid_client"
 
     def test_token_endpoint_malformed_code(self):
