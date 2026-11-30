@@ -998,7 +998,7 @@ class Provider:
             _tinfo = self.sdb.upgrade_to_token(areq["code"], issue_refresh=True)
         except AccessCodeUsed:
             error = TokenErrorResponse(error="invalid_grant", error_description="Access grant used")
-            return Unauthorized(error.to_json(), content="application/json")
+            return BadRequest(error.to_json(), content="application/json")
 
         logger.debug("_tinfo: %s", sanitize(_tinfo))
 

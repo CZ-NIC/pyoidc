@@ -614,11 +614,11 @@ class Provider(provider.Provider):
             authn, authn_class_ref = self.pick_auth(areq, "any")
         except IndexError:
             err = TokenErrorResponse(error="invalid_grant")
-            return Unauthorized(err.to_json(), content="application/json")
+            return BadRequest(err.to_json(), content="application/json")
         identity, _ts = authn.authenticated_as(username=areq["username"], password=areq["password"])
         if identity is None:
             err = TokenErrorResponse(error="invalid_grant")
-            return Unauthorized(err.to_json(), content="application/json")
+            return BadRequest(err.to_json(), content="application/json")
         # We are returning a token
         areq["response_type"] = ["token"]
         authn_event = AuthnEvent(

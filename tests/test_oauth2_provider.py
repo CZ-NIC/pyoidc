@@ -731,6 +731,8 @@ class TestProvider:
         txt = areq.to_urlencoded()
 
         resp = self.provider.token_endpoint(request=txt)
+        # RFC 6749, section 5.2: invalid_grant is a 400, only invalid_client is a 401
+        assert resp.status_code == 400
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"
 

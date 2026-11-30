@@ -501,6 +501,7 @@ class TestProvider:
         areq["client_id"] = "client1"  # Token endpoint would fill that in based on client_authn
         resp = self.provider.password_grant_type(areq)
 
+        assert resp.status_code == 400
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"
 
@@ -512,5 +513,6 @@ class TestProvider:
         areq["client_id"] = "client1"  # Token endpoint would fill that in based on client_authn
         resp = self.provider.password_grant_type(areq)
 
+        assert resp.status_code == 400
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"
