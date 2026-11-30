@@ -924,13 +924,13 @@ class Provider(AProvider):
 
         # assert that the code is valid
         if self.sdb.is_revoked(_access_code):
-            return error_response("invalid_request", descr="Token is revoked")
+            return error_response("invalid_grant", descr="Token is revoked")
 
         # Session might not exist or _access_code malformed
         try:
             _info = _sdb[_access_code]
         except KeyError:
-            return error_response("invalid_request", descr="Code is invalid")
+            return error_response("invalid_grant", descr="Code is invalid")
 
         # If redirect_uri was in the initial authorization request verify that it is here as well
         # Mismatch would raise in oic.oauth2.provider.Provider.token_endpoint
@@ -950,7 +950,7 @@ class Provider(AProvider):
             logger.error("%s", err)
             # Should revoke the token issued to this access code
             _sdb.revoke_all_tokens(_access_code)
-            return error_response("access_denied", descr="Access Code already used")
+            return error_response("invalid_grant", descr="Access Code already used")
 
         if "openid" in _info["scope"]:
             userinfo = self.userinfo_in_id_token_claims(_info)
@@ -989,9 +989,9 @@ class Provider(AProvider):
         try:
             _info = _sdb.refresh_token(rtoken, client_id=client_id)
         except ExpiredToken:
-            return error_response("invalid_request", descr="Refresh token is expired")
+            return error_response("invalid_grant", descr="Refresh token is expired")
         except WrongTokenType:
-            return error_response("invalid_request", descr="Not a refresh token")
+            return error_response("invalid_grant", descr="Not a refresh token")
 
         if "openid" in _info["scope"] and "authn_event" in _info:
             userinfo = self.userinfo_in_id_token_claims(_info)
@@ -1117,7 +1117,7 @@ class Provider(AProvider):
         try:
             _token = self._parse_access_token(request, **kwargs)
         except ParameterError:
-            return error_response("invalid_request", descr="Token is malformed")
+            return self.invalid_token_response(error=None)
         return self._do_user_info(_token, **kwargs)
 
     def _parse_access_token(self, request, **kwargs):
@@ -1574,14 +1574,14 @@ class Provider(AProvider):
         # verify the access token, has to be key into the client information
         # database.
         if not authn.startswith("Bearer "):
-            return error_response("invalid_request")
+            return self.invalid_token_response(error=None)
         token = authn[len("Bearer ") :]
 
         # Get client_id from request
         _info = parse_qs(request)
         cid = _info.get("client_id")
         if cid is None:
-            return self.invalid_token_response(error=None)
+            return error_response("invalid_request", descr="Missing client_id")
         client_id = cid[0]
 
         cdb_entry = self.cdb.get(client_id)

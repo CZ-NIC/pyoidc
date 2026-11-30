@@ -505,7 +505,7 @@ class TestProvider:
         )
         resp = self.provider.code_grant_type(areq)
         atr = TokenErrorResponse().deserialize(resp.message, "json")
-        assert atr["error"] == "invalid_request"
+        assert atr["error"] == "invalid_grant"
         assert atr["error_description"] == "Token is revoked"
 
     def test_code_grant_type_no_session(self):
@@ -519,7 +519,7 @@ class TestProvider:
         )
         resp = self.provider.code_grant_type(areq)
         atr = TokenErrorResponse().deserialize(resp.message, "json")
-        assert atr["error"] == "invalid_request"
+        assert atr["error"] == "invalid_grant"
         assert atr["error_description"] == "Code is invalid"
 
     def test_code_grant_type_missing_redirect_uri(self):
@@ -594,7 +594,7 @@ class TestProvider:
         )
         resp = self.provider.code_grant_type(areq)
         atr = TokenErrorResponse().deserialize(resp.message, "json")
-        assert atr["error"] == "access_denied"
+        assert atr["error"] == "invalid_grant"
         assert atr["error_description"] == "Access Code already used"
 
     def test_code_grant_type_refresh(self):
@@ -922,10 +922,10 @@ class TestProvider:
 
         resp = self.provider.userinfo_endpoint(request=uir.to_urlencoded(), authn="Not a token")
 
-        assert json.loads(resp.message) == {
-            "error_description": "Token is malformed",
-            "error": "invalid_request",
-        }
+        # RFC 6750, section 3.1: no (usable) credentials is a 401 challenge without an error code
+        assert resp.status_code == 401
+        assert resp.headers[0][0] == "WWW-Authenticate"
+        assert "error=" not in resp.headers[0][1]
 
     def test_userinfo_endpoint_mising_authn(self):
         authreq = AuthorizationRequest(
@@ -1936,18 +1936,19 @@ class TestProvider:
         assert json.loads(resp.message) == regresp.to_dict()
 
     def test_read_registration_malformed_authn(self):
+        # RFC 6750, section 3.1: no (usable) credentials is a 401 challenge without an error code
         resp = self.provider.read_registration("wrong string", "request")
-        assert resp.status_code == 400
-        assert json.loads(resp.message) == {
-            "error": "invalid_request",
-            "error_description": None,
-        }
-
-    def test_read_registration_missing_clientid(self):
-        resp = self.provider.read_registration("Bearer wrong string", "request")
         assert resp.status_code == 401
         assert resp.headers[0][0] == "WWW-Authenticate"
         assert "error=" not in resp.headers[0][1]
+
+    def test_read_registration_missing_clientid(self):
+        resp = self.provider.read_registration("Bearer wrong string", "request")
+        assert resp.status_code == 400
+        assert json.loads(resp.message) == {
+            "error": "invalid_request",
+            "error_description": "Missing client_id",
+        }
 
     def test_read_registration_wrong_cid(self):
         rr = RegistrationRequest(
@@ -2127,7 +2128,7 @@ class TestProvider:
 
         resp = self.provider.refresh_token_grant_type(rareq)
         atr = TokenErrorResponse().deserialize(resp.message, "json")
-        assert atr["error"] == "invalid_request"
+        assert atr["error"] == "invalid_grant"
         assert atr["error_description"] == "Not a refresh token"
 
     def test_refresh_token_grant_type_expired(self):
@@ -2168,7 +2169,7 @@ class TestProvider:
 
         resp = self.provider.refresh_token_grant_type(rareq)
         atr = TokenErrorResponse().deserialize(resp.message, "json")
-        assert atr["error"] == "invalid_request"
+        assert atr["error"] == "invalid_grant"
         assert atr["error_description"] == "Refresh token is expired"
 
     def test_authorization_endpoint_faulty_request_uri(self):

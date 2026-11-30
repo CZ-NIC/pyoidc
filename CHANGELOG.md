@@ -29,6 +29,10 @@ The format is based on the [KeepAChangeLog] project.
   mismatch return `invalid_grant` (400) instead of `unauthorized_client` (401); an unknown `grant_type` returns
   `unsupported_grant_type` (400) instead of raising `UnSupported` in `oic.oauth2.provider.Provider.token_endpoint`.
   The extension provider's introspection and revocation endpoints return `invalid_client` instead of `unauthorized_client`.
+  The OpenID provider token endpoint likewise returns `invalid_grant` for a revoked, unknown or already used code and
+  for an expired or wrong-type refresh token (it returned `invalid_request` or `access_denied`). A missing or non-Bearer
+  `Authorization` header at the userinfo and client read endpoints returns a 401 challenge instead of 400
+  `invalid_request`; a missing `client_id` at the client read endpoint returns 400 `invalid_request`.
 
 ### Fixed
 
