@@ -1148,19 +1148,19 @@ class Provider(AProvider):
         try:
             typ, key = _sdb.access_token.type_and_key(token)
         except Exception:
-            return error_response("invalid_token", descr="Invalid Token", status_code=401)
+            return self.invalid_token_response(descr="Invalid Token")
 
         _log_debug("access_token type: '{}'".format(typ))
 
         if typ != "T":
             logger.error("Wrong token type: %s", typ)
-            raise FailedAuthentication("Wrong type of token")
+            return self.invalid_token_response(descr="Wrong type of token")
 
         if _sdb.access_token.is_expired(token):
-            return error_response("invalid_token", descr="Token is expired", status_code=401)
+            return self.invalid_token_response(descr="Token is expired")
 
         if _sdb.is_revoked(key):
-            return error_response("invalid_token", descr="Token is revoked", status_code=401)
+            return self.invalid_token_response(descr="Token is revoked")
         session = _sdb[key]
 
         # Scope can translate to userinfo_claims

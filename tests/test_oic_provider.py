@@ -755,6 +755,26 @@ class TestProvider:
         ident = OpenIDSchema().deserialize(resp.message, "json")
         assert _eq(ident.keys(), ["nickname", "sub", "name", "email"])
 
+    def test_userinfo_endpoint_wrong_token_type(self):
+        self.cons.client_secret = "drickyoughurt"
+        self.cons.config["response_type"] = ["code"]
+        self.cons.config["request_method"] = "parameter"
+        state, location = self.cons.begin("openid", "code", path="http://localhost:8087")
+
+        resp = self.provider.authorization_endpoint(request=urlparse(location).query)
+        aresp = AuthorizationResponse().deserialize(urlparse(resp.message).query, "urlencoded")
+
+        # An authorization code is not an access token
+        uir = UserInfoRequest(access_token=aresp["code"], schema="openid")
+        resp = self.provider.userinfo_endpoint(request=uir.to_urlencoded())
+
+        assert resp.status_code == 401
+        assert json.loads(resp.message)["error"] == "invalid_token"
+        assert (
+            "WWW-Authenticate",
+            'Bearer realm="{}", error="invalid_token"'.format(self.provider.baseurl),
+        ) in resp.headers
+
     def test_userinfo_endpoint_expired(self):
         self.cons.client_secret = "drickyoughurt"
         self.cons.config["response_type"] = ["token"]
@@ -776,6 +796,11 @@ class TestProvider:
         message = json.loads(resp.message)
         assert message["error"] == "invalid_token"
         assert message["error_description"] == "Token is expired"
+        assert resp.status_code == 401
+        assert (
+            "WWW-Authenticate",
+            'Bearer realm="{}", error="invalid_token"'.format(self.provider.baseurl),
+        ) in resp.headers
 
     def test_userinfo_endpoint_extra_claim(self):
         # We have to recreate the cache again

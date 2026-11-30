@@ -922,16 +922,20 @@ class Provider:
         """Not implemented here."""
         return None
 
-    def invalid_token_response(self, error="invalid_token"):
-        """Build the 401 response for a missing or wrong registration access token.
+    def invalid_token_response(self, error="invalid_token", descr=None):
+        """Build the 401 response for a missing or wrong bearer token.
 
         RFC 6750, section 3: a 401 carries a `WWW-Authenticate: Bearer` challenge; `error` is left out (None) when
-        the request lacked any credentials.
+        the request lacked any credentials. With `descr` the body is a JSON error response, otherwise it is empty.
         """
         challenge = 'Bearer realm="{}"'.format(self.baseurl or "token")
         if error:
             challenge += ', error="{}"'.format(error)
-        return Unauthorized(headers=[("WWW-Authenticate", challenge)])
+        headers = [("WWW-Authenticate", challenge)]
+        if descr:
+            body = ErrorResponse(error=error, error_description=descr).to_json()
+            return Unauthorized(body, content="application/json", headers=headers)
+        return Unauthorized(headers=headers)
 
     def invalid_client_response(self, err):
         """Build the 401 response for failed client authentication.

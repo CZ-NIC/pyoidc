@@ -40,7 +40,7 @@ The format is based on the [KeepAChangeLog] project.
   the introspection and revocation endpoints, with HTTP 200 (the `status` argument of `Response` was ignored); a wrong
   client secret there raised an unhandled `AuthnFailure`. They now return 400 `invalid_grant` and 401 `invalid_client`.
   The 401 `invalid_client` responses carry a `WWW-Authenticate: Basic` header (RFC 6749, section 5.2), and the 401
-  responses of the registration endpoints a `WWW-Authenticate: Bearer` header (RFC 6750, section 3).
+  responses of the registration and userinfo endpoints a `WWW-Authenticate: Bearer` header (RFC 6750, section 3).
 
 [#896]: https://github.com/CZ-NIC/pyoidc/pull/896
 [#897]: https://github.com/CZ-NIC/pyoidc/pull/897
