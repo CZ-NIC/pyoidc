@@ -30,6 +30,7 @@ The format is based on the [KeepAChangeLog] project.
 - [#907]: LogoutToken accepts extra members in the `events` claim
 - [#910]: Reject relative (non-absolute), malformed and unsafe-scheme redirect_uris and post_logout_redirect_uris during client registration
 - [#911]: Reject missing redirect_uri in token requests
+- [#912]: Error description hardening
 
 [#896]: https://github.com/CZ-NIC/pyoidc/pull/896
 [#897]: https://github.com/CZ-NIC/pyoidc/pull/897
@@ -37,6 +38,7 @@ The format is based on the [KeepAChangeLog] project.
 [#907]: https://github.com/CZ-NIC/pyoidc/pull/907
 [#910]: https://github.com/CZ-NIC/pyoidc/pull/910
 [#911]: https://github.com/CZ-NIC/pyoidc/pull/911
+[#912]: https://github.com/CZ-NIC/pyoidc/pull/912
 
 ## 1.7.0 [2024-04-25]
 ### Changed
