@@ -922,7 +922,7 @@ class Provider:
         """Not implemented here."""
         return None
 
-    def invalid_token_response(self, error="invalid_token", descr=None):
+    def invalid_token_response(self, error: str | None = "invalid_token", descr: str | None = None) -> Unauthorized:
         """Build the 401 response for a missing or wrong bearer token.
 
         RFC 6750, section 3: a 401 carries a `WWW-Authenticate: Bearer` challenge; `error` is left out (None) when
@@ -937,7 +937,7 @@ class Provider:
             return Unauthorized(body, content="application/json", headers=headers)
         return Unauthorized(headers=headers)
 
-    def invalid_client_response(self, err):
+    def invalid_client_response(self, err: Exception) -> Unauthorized:
         """Build the 401 response for failed client authentication.
 
         RFC 6749, section 5.2: the response MUST carry a `WWW-Authenticate` header when the client used the
