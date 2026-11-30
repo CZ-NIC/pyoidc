@@ -12,6 +12,7 @@ from oic.oauth2.consumer import Consumer as OauthConsumer
 from oic.oic.consumer import Consumer as OicConsumer
 from oic.utils.authn.client import CLIENT_AUTHN_METHOD
 from oic.utils.session_backend import DictSessionBackend
+from oic.utils.settings import OauthConsumerSettings, OicClientSettings
 
 AUTHORIZATION_ENDPOINT = "https://example.com/authorization"
 TOKEN_ENDPOINT = "https://example.com/token"
@@ -66,12 +67,16 @@ def _token_request(rsps):
 class OauthFlow:
     """Drive oic.oauth2.consumer.Consumer through begin() and complete()."""
 
-    def __init__(self, config):
+    settings_cls = OauthConsumerSettings
+
+    def __init__(self, config, settings=None):
         self.config = config
+        self.settings = settings
 
     def consumer(self, session_db):
         return OauthConsumer(
             session_db,
+            settings=self.settings,
             client_config={"client_id": "client_1", "config": dict(self.config)},
             server_info=SERVER_INFO,
             authz_page="/authz",
@@ -90,8 +95,11 @@ class OauthFlow:
 class OicFlow:
     """Drive oic.oic.consumer.Consumer through begin(), parse_authz() and complete()."""
 
-    def __init__(self, config):
+    settings_cls = OicClientSettings
+
+    def __init__(self, config, settings=None):
         self.config = config
+        self.settings = settings
 
     def consumer(self, session_db):
         client_config = {
@@ -99,6 +107,8 @@ class OicFlow:
             "client_authn_method": CLIENT_AUTHN_METHOD,
             "config": dict(self.config),
         }
+        if self.settings is not None:
+            client_config["settings"] = self.settings
         consumer = OicConsumer(
             session_db,
             {"authz_page": "authz", "scope": ["openid"], "response_type": "code"},
@@ -214,3 +224,85 @@ def test_verifier_removed_from_session_after_complete_with_session_state():
         consumer.complete(state, session_state="session_1")
 
     assert _saved_verifiers(session_db) == []
+
+
+@pytest.mark.parametrize("code_challenge", [{}, {"method": "S256"}], ids=["empty", "method_only"])
+def test_default_code_challenge_settings(flow_cls, code_challenge):
+    # An empty code_challenge setting switches PKCE on, with the defaults
+    flow = flow_cls({"code_challenge": code_challenge})
+    consumer = flow.consumer(DictSessionBackend())
+    state, location = flow.begin(consumer)
+
+    with responses.RequestsMock() as rsps:
+        _add_token_response(rsps, state)
+        flow.complete(consumer, state)
+        token_request = _token_request(rsps)
+
+    authz_request = _query(location)
+    assert authz_request["code_challenge_method"] == "S256"
+    assert _s256(token_request["code_verifier"]) == authz_request["code_challenge"]
+    assert len(token_request["code_verifier"]) == 64
+
+
+@pytest.mark.parametrize("code_challenge", [None, False], ids=["none", "false"])
+def test_no_pkce_when_switched_off(flow_cls, code_challenge):
+    flow = flow_cls({"code_challenge": code_challenge})
+    consumer = flow.consumer(DictSessionBackend())
+    state, location = flow.begin(consumer)
+
+    with responses.RequestsMock() as rsps:
+        _add_token_response(rsps, state)
+        flow.complete(consumer, state)
+        token_request = _token_request(rsps)
+
+    assert "code_challenge" not in _query(location)
+    assert "code_verifier" not in token_request
+    assert _saved_verifiers(consumer.sdb) == []
+
+
+def test_code_verifier_store_is_used(flow_cls):
+    store: dict[str, str] = {}
+    flow = flow_cls(PKCE_CONFIG, settings=flow_cls.settings_cls(code_verifier_store=store))
+    consumer = flow.consumer(CopyingSessionBackend())
+    state, location = flow.begin(consumer)
+
+    assert set(store) == {state}
+    # The verifier is in the store, not in the session
+    assert _saved_verifiers(consumer.sdb) == []
+
+    with responses.RequestsMock() as rsps:
+        _add_token_response(rsps, state)
+        flow.complete(consumer, state)
+        token_request = _token_request(rsps)
+
+    assert _s256(token_request["code_verifier"]) == _query(location)["code_challenge"]
+    assert store == {}
+
+
+def test_code_verifier_store_shared_between_consumers(flow_cls):
+    store: dict[str, str] = {}
+    session_db = CopyingSessionBackend()
+
+    def new_flow():
+        return flow_cls(PKCE_CONFIG, settings=flow_cls.settings_cls(code_verifier_store=store))
+
+    first = new_flow()
+    state, location = first.begin(first.consumer(session_db))
+    second = new_flow()
+
+    with responses.RequestsMock() as rsps:
+        _add_token_response(rsps, state)
+        second.complete(second.consumer(session_db), state)
+        token_request = _token_request(rsps)
+
+    assert _s256(token_request["code_verifier"]) == _query(location)["code_challenge"]
+
+
+def test_session_does_not_contain_the_settings():
+    # The settings are configuration, not session data. They may hold the shared verifier store.
+    store: dict[str, str] = {}
+    flow = OicFlow(PKCE_CONFIG, settings=OicClientSettings(code_verifier_store=store))
+    session_db = CopyingSessionBackend()
+    state, _ = flow.begin(flow.consumer(session_db))
+
+    assert "settings" not in session_db[state]

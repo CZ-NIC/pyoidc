@@ -84,6 +84,7 @@ IGNORE = [
     "wf",
     "events",
     "message_factory",
+    "settings",
     "code_verifiers",
     "_own_code_verifier_store",
 ]
