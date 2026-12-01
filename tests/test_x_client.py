@@ -1,9 +1,12 @@
+import hashlib
+import json
 from urllib.parse import parse_qs
 
 import pytest
 import responses
+from jwkest import b64e
 
-from oic import rndstr
+from oic import rndstr, unreserved
 from oic.exception import PyoidcError
 from oic.extension.client import Client
 from oic.extension.provider import Provider
@@ -75,6 +78,7 @@ def test_pkce_verify_256(session_db_factory):
     resp = _prov.verify_code_challenge("XXX", args["code_challenge"])
     assert isinstance(resp, Response)
     assert resp.info()["status_code"] == 400
+    assert json.loads(resp.message)["error"] == "invalid_grant"
 
 
 def test_pkce_verify_512(session_db_factory):
@@ -96,6 +100,63 @@ def test_pkce_verify_512(session_db_factory):
     resp = _prov.verify_code_challenge("XXX", args["code_challenge"])
     assert isinstance(resp, Response)
     assert resp.info()["status_code"] == 400
+    assert json.loads(resp.message)["error"] == "invalid_grant"
+
+
+_CV = unreserved(64)
+_CC = b64e(hashlib.sha256(_CV.encode("ascii")).digest()).decode("ascii")
+
+
+@pytest.mark.parametrize(
+    "verifier,challenge,method",
+    [
+        # unknown / non-string method -> KeyError / TypeError
+        (_CV, _CC, "plain"),
+        (_CV, _CC, "unknown"),
+        (_CV, _CC, None),
+        (_CV, _CC, ["S256"]),
+        # non-ASCII verifier -> UnicodeEncodeError
+        ("äöü" * 15, _CC, "S256"),
+        # non-ASCII / lone surrogate / non-string challenge
+        (_CV, "\ud800" + "a" * 42, "S256"),
+        (_CV, "ä" * 43, "S256"),
+        (_CV, None, "S256"),
+        (_CV, 123, "S256"),
+        (_CV, ["x" * 43], "S256"),
+        # non-string verifier -> AttributeError
+        (None, _CC, "S256"),
+        (12345, _CC, "S256"),
+        ([_CV, _CV], _CC, "S256"),
+        # RFC 7636, section 4.1: 43-128 unreserved characters
+        ("a" * 42, _CC, "S256"),
+        ("a" * 129, _CC, "S256"),
+        ("a" * 42 + "!", _CC, "S256"),
+    ],
+    ids=[
+        "method-plain",
+        "method-unknown",
+        "method-null",
+        "method-list",
+        "verifier-non-ascii",
+        "challenge-lone-surrogate",
+        "challenge-non-ascii",
+        "challenge-null",
+        "challenge-int",
+        "challenge-list",
+        "verifier-null",
+        "verifier-int",
+        "verifier-list",
+        "verifier-too-short",
+        "verifier-too-long",
+        "verifier-bad-char",
+    ],
+)
+def test_pkce_verify_invalid_input(verifier, challenge, method):
+    resp = Provider.verify_code_challenge(verifier, challenge, method)
+
+    assert isinstance(resp, Response)
+    assert resp.info()["status_code"] == 400
+    assert json.loads(resp.message)["error"] == "invalid_grant"
 
 
 JWKS = {

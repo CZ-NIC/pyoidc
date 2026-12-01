@@ -1,3 +1,4 @@
+import base64
 import datetime
 import json
 import logging
@@ -162,6 +163,10 @@ USERDB = {
 }
 
 URLMAP = {CLIENT_ID: ["https://example.com/authz"]}
+
+# client_secret_basic credentials of two clients from CDB
+BASIC_A1B2C3 = "Basic " + base64.b64encode(b"a1b2c3:very_secret").decode("ascii")
+BASIC_CLIENT0 = "Basic " + base64.b64encode(b"client0:very_secret").decode("ascii")
 
 
 def _eq(l1, l2):
@@ -2250,6 +2255,106 @@ class TestProvider:
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"
         assert atr["error_description"] == "Refresh token is expired"
+
+    # --- grants must be bound to the client they were issued to (RFC 6749, sections 4.1.3 and 6) ---
+
+    def _grant_for_a1b2c3(self):
+        authreq = AuthorizationRequest(
+            state="state",
+            redirect_uri="http://localhost:8087/authz",
+            client_id="a1b2c3",
+            response_type="code",
+            scope=["openid", "offline_access"],
+            nonce="nonce",
+        )
+        _sdb = self.provider.sdb
+        sid = _sdb.access_token.key(user="sub", areq=authreq)
+        access_grant = _sdb.access_token(sid=sid)
+        _sdb[sid] = {
+            "oauth_state": "authz",
+            "authn_event": AuthnEvent("user", "salt").to_json(),
+            "authzreq": authreq.to_json(),
+            "client_id": "a1b2c3",
+            "code": access_grant,
+            "code_used": False,
+            "scope": ["openid", "offline_access"],
+            "redirect_uri": "http://localhost:8087/authz",
+        }
+        _sdb.do_sub(sid, "client_salt")
+        return sid, access_grant
+
+    def _code_request(self, code, **kwargs):
+        return AccessTokenRequest(
+            code=code, redirect_uri="http://localhost:8087/authz", grant_type="authorization_code", **kwargs
+        ).to_urlencoded()
+
+    def _refresh_token_for_a1b2c3(self):
+        _, access_grant = self._grant_for_a1b2c3()
+        return self.provider.sdb.upgrade_to_token(access_grant, issue_refresh=True)["refresh_token"]
+
+    def test_token_endpoint_code_by_owner(self):
+        # Control: the client the code was issued to gets its tokens
+        _, access_grant = self._grant_for_a1b2c3()
+
+        resp = self.provider.token_endpoint(request=self._code_request(access_grant), authn=BASIC_A1B2C3)
+
+        assert resp.status_code == 200
+        assert "access_token" in json.loads(resp.message)
+
+    def test_token_endpoint_code_issued_to_other_client(self):
+        sid, access_grant = self._grant_for_a1b2c3()
+
+        resp = self.provider.token_endpoint(request=self._code_request(access_grant), authn=BASIC_CLIENT0)
+
+        assert resp.status_code == 400
+        assert json.loads(resp.message)["error"] == "invalid_grant"
+        assert self.provider.sdb[sid]["code_used"] is False
+
+    def test_token_endpoint_code_client_id_must_match_authenticated_client(self):
+        # Authenticated as client0 via HTTP Basic, while the body claims to be the code's owner a1b2c3
+        sid, access_grant = self._grant_for_a1b2c3()
+
+        resp = self.provider.token_endpoint(
+            request=self._code_request(access_grant, client_id="a1b2c3"), authn=BASIC_CLIENT0
+        )
+
+        assert resp.status_code == 401
+        assert json.loads(resp.message)["error"] == "invalid_client"
+        assert self.provider.sdb[sid]["code_used"] is False
+
+    def test_token_endpoint_refresh_token_by_owner(self):
+        # Control: the client the refresh token was issued to can use it
+        rareq = RefreshAccessTokenRequest(refresh_token=self._refresh_token_for_a1b2c3())
+
+        resp = self.provider.token_endpoint(request=rareq.to_urlencoded(), authn=BASIC_A1B2C3)
+
+        assert resp.status_code == 200
+        assert "access_token" in json.loads(resp.message)
+
+    def test_token_endpoint_refresh_token_issued_to_other_client(self):
+        rareq = RefreshAccessTokenRequest(refresh_token=self._refresh_token_for_a1b2c3())
+
+        resp = self.provider.token_endpoint(request=rareq.to_urlencoded(), authn=BASIC_CLIENT0)
+
+        assert resp.status_code == 400
+        assert json.loads(resp.message)["error"] == "invalid_grant"
+
+    def test_token_endpoint_refresh_client_id_must_match_authenticated_client(self):
+        rareq = RefreshAccessTokenRequest(refresh_token=self._refresh_token_for_a1b2c3(), client_id="a1b2c3")
+
+        resp = self.provider.token_endpoint(request=rareq.to_urlencoded(), authn=BASIC_CLIENT0)
+
+        assert resp.status_code == 401
+        assert json.loads(resp.message)["error"] == "invalid_client"
+
+    def test_refresh_token_grant_type_issued_to_other_client(self):
+        # The grant type handler itself must check the owner, too
+        rareq = RefreshAccessTokenRequest(refresh_token=self._refresh_token_for_a1b2c3(), client_id="client0")
+
+        resp = self.provider.refresh_token_grant_type(rareq)
+
+        assert resp.status_code == 400
+        assert json.loads(resp.message)["error"] == "invalid_grant"
 
     def test_authorization_endpoint_faulty_request_uri(self):
         bib = {

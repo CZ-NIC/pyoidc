@@ -54,6 +54,8 @@ The format is based on the [KeepAChangeLog] project.
   client secret there raised an unhandled `AuthnFailure`. They now return 400 `invalid_grant` and 401 `invalid_client`.
   The 401 `invalid_client` responses carry a `WWW-Authenticate: Basic` header (RFC 6749, section 5.2), and the 401
   responses of the registration and userinfo endpoints a `WWW-Authenticate: Bearer` header (RFC 6750, section 3).
+- [GHSA-xpwf-j9jp-r689]: Fix PKCE issues in the extension provider
+- [GHSA-xpwf-j9jp-r689]: Reject authorization codes and refresh tokens issued to another client at the token endpoint
 
 [GHSA-prfp-w4rg-5479]: https://github.com/CZ-NIC/pyoidc/security/advisories/GHSA-prfp-w4rg-5479
 [#896]: https://github.com/CZ-NIC/pyoidc/pull/896
@@ -65,6 +67,7 @@ The format is based on the [KeepAChangeLog] project.
 [#912]: https://github.com/CZ-NIC/pyoidc/pull/912
 [#913]: https://github.com/CZ-NIC/pyoidc/pull/913
 [#914]: https://github.com/CZ-NIC/pyoidc/pull/914
+[GHSA-xpwf-j9jp-r689]: https://github.com/CZ-NIC/pyoidc/security/advisories/GHSA-xpwf-j9jp-r689
 
 ## 1.7.0 [2024-04-25]
 ### Changed

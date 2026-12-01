@@ -1,10 +1,12 @@
+import hashlib
 import json
 import time
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from jwkest import b64e
 
-from oic import rndstr
+from oic import rndstr, unreserved
 from oic.extension.client import Client
 from oic.extension.message import TokenIntrospectionRequest, TokenIntrospectionResponse, TokenRevocationRequest
 from oic.extension.provider import Provider
@@ -21,6 +23,7 @@ from oic.utils.authn.authn_context import AuthnBroker
 from oic.utils.authn.client import verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import Implicit
+from oic.utils.http_util import Response
 from oic.utils.keyio import KeyBundle, KeyJar
 from oic.utils.sdb import DefaultToken, SessionDB, lv_pack, lv_unpack
 from oic.utils.session_backend import DictSessionBackend
@@ -133,42 +136,47 @@ AUTHN_BROKER2.add("UNDEFINED", DummyAuthn(None, "username", "password"))
 AUTHZ = Implicit()
 
 
+@pytest.fixture
+def provider():
+    kb = KeyBundle(JWKS["keys"])
+    kj = KeyJar()
+    kj.issuer_keys[""] = [kb]
+
+    _sdb = SessionDB(
+        "https://example.com/",
+        db=DictSessionBackend(),
+        code_factory=DefaultToken("supersecret", "verybadpassword", typ="A", lifetime=600),
+        token_factory=JWTToken(
+            "T",
+            keyjar=kj,
+            lt_pattern={"code": 3600, "token": 900},
+            iss="https://example.com/as",
+            sign_alg="RS256",
+        ),
+        refresh_token_factory=JWTToken(
+            "R",
+            keyjar=kj,
+            lt_pattern={"": 24 * 3600},
+            iss="https://example.com/as",
+            token_storage={},
+        ),
+    )
+    #  name, sdb, cdb, authn_broker, authz, client_authn,
+    return Provider(
+        "as",
+        _sdb,
+        CDB,
+        AUTHN_BROKER,
+        AUTHZ,
+        verify_client,
+        baseurl="https://example.com/as",
+    )
+
+
 class TestProvider:
     @pytest.fixture(autouse=True)
-    def create_provider(self):
-        kb = KeyBundle(JWKS["keys"])
-        kj = KeyJar()
-        kj.issuer_keys[""] = [kb]
-
-        _sdb = SessionDB(
-            "https://example.com/",
-            db=DictSessionBackend(),
-            code_factory=DefaultToken("supersecret", "verybadpassword", typ="A", lifetime=600),
-            token_factory=JWTToken(
-                "T",
-                keyjar=kj,
-                lt_pattern={"code": 3600, "token": 900},
-                iss="https://example.com/as",
-                sign_alg="RS256",
-            ),
-            refresh_token_factory=JWTToken(
-                "R",
-                keyjar=kj,
-                lt_pattern={"": 24 * 3600},
-                iss="https://example.com/as",
-                token_storage={},
-            ),
-        )
-        #  name, sdb, cdb, authn_broker, authz, client_authn,
-        self.provider = Provider(
-            "as",
-            _sdb,
-            CDB,
-            AUTHN_BROKER,
-            AUTHZ,
-            verify_client,
-            baseurl="https://example.com/as",
-        )
+    def create_provider(self, provider):
+        self.provider = provider
 
     def test_authorization_endpoint_faulty_redirect_uri(self):
         bib = {
@@ -517,3 +525,275 @@ class TestProvider:
         assert resp.status_code == 400
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"
+
+
+REDIRECT_URI = "http://example.com/authz"
+
+
+def _s256(verifier):
+    return b64e(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+
+
+def _s512(verifier):
+    return b64e(hashlib.sha512(verifier.encode("ascii")).digest()).decode("ascii")
+
+
+def _assert_error(resp, status_code, error):
+    assert isinstance(resp, Response), "expected an error Response, got {!r}".format(resp)
+    assert resp.status_code == status_code
+    assert json.loads(resp.message)["error"] == error
+
+
+def _assert_token(resp):
+    assert isinstance(resp, Response), "expected a token Response, got {!r}".format(resp)
+    assert resp.status_code == 200
+    assert "access_token" in json.loads(resp.message)
+
+
+class _SessionHelper:
+    def _make_code(self, **authzreq_extra):
+        """Store a session as the authorization endpoint would and return (sid, code).
+
+        The authorization request is stored as raw JSON so tests can inject values
+        of any JSON type, as a client could via request objects or repeated params.
+        """
+        authzreq = {
+            "state": "state",
+            "redirect_uri": REDIRECT_URI,
+            "client_id": "client1",
+            "response_type": ["code"],
+        }
+        authzreq.update(authzreq_extra)
+
+        _sdb = self.provider.sdb
+        sid = _sdb.access_token.key(user="sub", areq=AuthorizationRequest(client_id="client1"))
+        access_grant = _sdb.token_factory["code"](sid=sid)
+        _sdb[sid] = {
+            "oauth_state": "authz",
+            "sub": "sub",
+            "authzreq": json.dumps(authzreq),
+            "client_id": "client1",
+            "code": access_grant,
+            "code_used": False,
+            "redirect_uri": REDIRECT_URI,
+            "response_type": ["code"],
+        }
+        return sid, access_grant
+
+    def _token_request(self, code, **extra):
+        return AccessTokenRequest(
+            code=code,
+            redirect_uri=REDIRECT_URI,
+            client_id="client1",
+            client_secret="hemlighet",
+            grant_type="authorization_code",
+            **extra,
+        )
+
+    def _token(self, code, **extra):
+        return self.provider.token_endpoint(request=self._token_request(code, **extra).to_urlencoded())
+
+
+class TestPKCE(_SessionHelper):
+    """PKCE (RFC 7636) handling at the token endpoint of oic.extension.provider.Provider."""
+
+    @pytest.fixture(autouse=True)
+    def create_provider(self, provider):
+        self.provider = provider
+
+    # --- PKCE bypass and broken success path ---
+
+    def test_challenge_without_verifier_is_rejected(self):
+        cv = unreserved(64)
+        sid, code = self._make_code(code_challenge=_s256(cv), code_challenge_method="S256")
+
+        resp = self._token(code)
+
+        _assert_error(resp, 400, "invalid_grant")
+        assert self.provider.sdb[sid]["code_used"] is False
+
+    def test_challenge_with_correct_verifier_issues_token(self):
+        cv = unreserved(64)
+        _, code = self._make_code(code_challenge=_s256(cv), code_challenge_method="S256")
+
+        _assert_token(self._token(code, code_verifier=cv))
+
+    def test_challenge_without_method_defaults_to_s256(self):
+        # Deliberate deviation from RFC 7636, section 4.3 (which defaults to "plain"):
+        # pyoidc does not support "plain" and treats a missing method as S256.
+        cv = unreserved(64)
+        _, code = self._make_code(code_challenge=_s256(cv))
+
+        _assert_token(self._token(code, code_verifier=cv))
+
+    def test_challenge_s512_with_correct_verifier_issues_token(self):
+        cv = unreserved(96)
+        _, code = self._make_code(code_challenge=_s512(cv), code_challenge_method="S512")
+
+        _assert_token(self._token(code, code_verifier=cv))
+
+    def test_challenge_with_wrong_verifier_is_rejected(self):
+        cv = unreserved(64)
+        sid, code = self._make_code(code_challenge=_s256(cv), code_challenge_method="S256")
+
+        resp = self._token(code, code_verifier=unreserved(64))
+
+        _assert_error(resp, 400, "invalid_grant")
+        assert self.provider.sdb[sid]["code_used"] is False
+
+    def test_no_challenge_no_verifier_issues_token(self):
+        _, code = self._make_code()
+
+        _assert_token(self._token(code))
+
+    def test_verifier_without_challenge_is_rejected(self):
+        # RFC 9700, section 2.1.1: PKCE downgrade protection
+        _, code = self._make_code()
+
+        _assert_error(self._token(code, code_verifier=unreserved(64)), 400, "invalid_grant")
+
+    def test_challenge_from_authorization_endpoint_is_enforced(self):
+        cv = unreserved(64)
+        client = Client(**CLIENT_CONFIG)
+        client.authorization_endpoint = "https://example.com/as"
+        args = {
+            "redirect_uri": "http://localhost:8087/authz",
+            "state": rndstr(8),
+            "response_type": "code",
+            "code_challenge": _s256(cv),
+            "code_challenge_method": "S256",
+        }
+        url, _, _, _ = client.request_info(AuthorizationRequest, "GET", request_args=args)
+        resp = self.provider.authorization_endpoint(urlparse(url).query)
+        assert resp.status_code == 303
+        code = parse_qs(urlparse(resp.message).query)["code"][0]
+        assert json.loads(self.provider.sdb[code]["authzreq"])["code_challenge"] == _s256(cv)
+
+        areq = AccessTokenRequest(
+            code=code,
+            redirect_uri="http://localhost:8087/authz",
+            client_id="client1",
+            client_secret="hemlighet",
+            grant_type="authorization_code",
+        )
+        resp = self.provider.token_endpoint(request=areq.to_urlencoded())
+
+        _assert_error(resp, 400, "invalid_grant")
+
+    @pytest.mark.parametrize(
+        "method_query",
+        [
+            "code_challenge_method=plain",
+            "code_challenge_method=unknown",
+            "code_challenge_method=s256",
+            "code_challenge_method=S256&code_challenge_method=S256",
+        ],
+        ids=["plain", "unknown", "lowercase", "repeated"],
+    )
+    def test_unsupported_challenge_method_is_rejected_at_authorization_endpoint(self, method_query):
+        # RFC 7636, section 4.4.1: an unsupported transformation must be rejected by the
+        # authorization endpoint with an "invalid_request" error, not only at token time.
+        client = Client(**CLIENT_CONFIG)
+        client.authorization_endpoint = "https://example.com/as"
+        state = rndstr(8)
+        args = {
+            "redirect_uri": "http://localhost:8087/authz",
+            "state": state,
+            "response_type": "code",
+            "code_challenge": _s256(unreserved(64)),
+        }
+        url, _, _, _ = client.request_info(AuthorizationRequest, "GET", request_args=args)
+
+        resp = self.provider.authorization_endpoint(urlparse(url).query + "&" + method_query)
+
+        assert resp.status_code == 303
+        location = urlparse(resp.message)
+        assert location.netloc == "localhost:8087"
+        params = parse_qs(location.query)
+        assert "code" not in params, "authorization code issued despite unsupported code_challenge_method"
+        assert params.get("error") == ["invalid_request"]
+        assert params.get("state") == [state]
+
+    # --- malformed PKCE values must give 400, not an exception (HTTP 500) ---
+
+    @pytest.mark.parametrize(
+        "method",
+        ["plain", "unknown", None, ["S256", "S256"], 256],
+        ids=["plain", "unknown", "null", "list", "int"],
+    )
+    def test_unsupported_challenge_method_is_rejected(self, method):
+        cv = unreserved(64)
+        _, code = self._make_code(code_challenge=_s256(cv), code_challenge_method=method)
+
+        _assert_error(self._token(code, code_verifier=cv), 400, "invalid_grant")
+
+    @pytest.mark.parametrize(
+        "verifier",
+        ["äöü" * 15, "a" * 42, "a" * 129, "a" * 42 + "!", "a" * 42 + " "],
+        ids=["non-ascii", "too-short", "too-long", "bad-char", "space"],
+    )
+    def test_malformed_verifier_is_rejected(self, verifier):
+        _, code = self._make_code(code_challenge=_s256(unreserved(64)), code_challenge_method="S256")
+
+        _assert_error(self._token(code, code_verifier=verifier), 400, "invalid_grant")
+
+    @pytest.mark.parametrize(
+        "challenge",
+        [None, 123, ["x" * 43], {"a": "b"}, "\ud800" + "a" * 42, "ä" * 43],
+        ids=["null", "int", "list", "object", "lone-surrogate", "non-ascii"],
+    )
+    def test_malformed_challenge_is_rejected(self, challenge):
+        _, code = self._make_code(code_challenge=challenge, code_challenge_method="S256")
+
+        _assert_error(self._token(code, code_verifier=unreserved(64)), 400, "invalid_grant")
+
+    def test_repeated_verifier_parameter_is_rejected(self):
+        cv = unreserved(64)
+        _, code = self._make_code(code_challenge=_s256(cv), code_challenge_method="S256")
+        body = self._token_request(code, code_verifier=cv).to_urlencoded() + "&code_verifier=" + cv
+
+        _assert_error(self.provider.token_endpoint(request=body), 400, "invalid_grant")
+
+    @pytest.mark.parametrize("verifier", [12345, ["x" * 43], None], ids=["int", "list", "null"])
+    def test_non_string_verifier_in_json_request_is_rejected(self, verifier):
+        cv = unreserved(64)
+        _, code = self._make_code(code_challenge=_s256(cv), code_challenge_method="S256")
+        body = self._token_request(code).to_dict()
+        body["code_verifier"] = verifier
+
+        resp = self.provider.token_endpoint(request=json.dumps(body), dtype="json")
+
+        _assert_error(resp, 400, "invalid_grant")
+
+
+class TestClientBinding(_SessionHelper):
+    """A code may only be redeemed by the client it was issued to (RFC 6749, section 4.1.3)."""
+
+    @pytest.fixture(autouse=True)
+    def create_provider(self, provider):
+        self.provider = provider
+
+    def _token_as_a1b2c3(self, code, **extra):
+        areq = AccessTokenRequest(
+            code=code,
+            redirect_uri=REDIRECT_URI,
+            client_id="a1b2c3",
+            client_secret="drickyoughurt",
+            grant_type="authorization_code",
+            **extra,
+        )
+        return self.provider.token_endpoint(request=areq.to_urlencoded())
+
+    def test_code_issued_to_other_client_is_rejected(self):
+        sid, code = self._make_code()  # issued to client1
+
+        _assert_error(self._token_as_a1b2c3(code), 400, "invalid_grant")
+        assert self.provider.sdb[sid]["code_used"] is False
+
+    def test_pkce_code_issued_to_other_client_is_rejected(self):
+        # Knowing the verifier must not let another client redeem the code
+        cv = unreserved(64)
+        sid, code = self._make_code(code_challenge=_s256(cv), code_challenge_method="S256")
+
+        _assert_error(self._token_as_a1b2c3(code, code_verifier=cv), 400, "invalid_grant")
+        assert self.provider.sdb[sid]["code_used"] is False

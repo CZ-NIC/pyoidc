@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 from unittest.mock import Mock, patch
 from urllib.parse import quote_plus
@@ -299,6 +300,7 @@ class TestPKCE:
         resp = _prov.verify_code_challenge("XXX", args["code_challenge"])
         assert isinstance(resp, Response)
         assert resp.info()["status_code"] == 400
+        assert json.loads(resp.message)["error"] == "invalid_grant"
 
     def test_pkce_verify_512(self, session_db_factory):
         _cli = Client(config={"code_challenge": {"method": "S512", "length": 96}})
@@ -319,3 +321,4 @@ class TestPKCE:
         resp = _prov.verify_code_challenge("XXX", args["code_challenge"])
         assert isinstance(resp, Response)
         assert resp.info()["status_code"] == 400
+        assert json.loads(resp.message)["error"] == "invalid_grant"

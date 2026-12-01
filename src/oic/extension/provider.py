@@ -1,5 +1,7 @@
+import hmac
 import json
 import logging
+import re
 import socket
 from urllib.parse import parse_qs, urlparse
 
@@ -15,7 +17,7 @@ from oic.exception import (
 )
 from oic.extension.client import CC_METHOD
 from oic.extension.message import ClientRegistrationError, ExtensionMessageFactory, InvalidRedirectUri, MissingPage
-from oic.oauth2 import TokenErrorResponse, compact, provider
+from oic.oauth2 import TokenErrorResponse, compact, provider, redirect_authz_error
 from oic.oauth2.exception import CapabilitiesMisMatch, VerificationError
 from oic.oauth2.message import ErrorResponse, by_schema
 from oic.oauth2.provider import Endpoint
@@ -50,6 +52,14 @@ AUTH_METHODS_SUPPORTED = [
     "client_secret_jwt",
     "private_key_jwt",
 ]
+
+# RFC 7636, section 4.1: code-verifier = 43*128unreserved
+# Also used for code_challenge: BASE64URL (section 4.2) is a subset of it.
+PKCE_VALUE_RE = re.compile(r"[A-Za-z0-9\-._~]{43,128}")
+
+
+def _is_pkce_value(value):
+    return isinstance(value, str) and PKCE_VALUE_RE.fullmatch(value) is not None
 
 
 class ClientInfoEndpoint(Endpoint):
@@ -500,21 +510,63 @@ class Provider(provider.Provider):
             else:
                 return NoContent()
 
+    def auth_init(self, request):
+        info = super().auth_init(request)
+        if isinstance(info, Response):
+            return info
+
+        # RFC 7636, section 4.4.1: reject an unsupported transformation up front.
+        # The client and redirect_uri have been verified at this point.
+        areq = info["areq"]
+        if "code_challenge_method" in areq:
+            method = areq["code_challenge_method"]
+            if not isinstance(method, str) or method not in CC_METHOD:
+                logger.error("Unsupported PKCE code_challenge_method")
+                return redirect_authz_error(
+                    "invalid_request",
+                    info["redirect_uri"],
+                    "Unsupported code_challenge_method",
+                    areq.get("state", ""),
+                    areq["response_type"],
+                )
+        return info
+
     @staticmethod
     def verify_code_challenge(code_verifier, code_challenge, code_challenge_method="S256"):
         """Verify a PKCE (RFC7636) code challenge.
 
         :param code_verifier: The origin
         :param code_challenge: The transformed verifier used as challenge
-        :return:
+        :param code_challenge_method: The transformation used for the challenge
+        :return: True on success, an error `Response` otherwise
         """
-        _h = CC_METHOD[code_challenge_method](code_verifier.encode("ascii")).digest()
-        _cc = b64e(_h)
-        if _cc.decode("ascii") != code_challenge:
-            logger.error("PCKE Code Challenge check failed")
-            err = TokenErrorResponse(error="invalid_grant", error_description="PCKE check failed")
-            return BadRequest(err.to_json(), content="application/json")
+        # All three values come from client requests (the challenge and method via the
+        # stored authorization request), so they can have any type and content.
+        hash_method = None
+        if isinstance(code_challenge_method, str):
+            hash_method = CC_METHOD.get(code_challenge_method)
+        if hash_method is None:
+            logger.error("PKCE Code Challenge check failed: unsupported code_challenge_method")
+            return Provider._pkce_error("PKCE check failed")
+        if not _is_pkce_value(code_verifier):
+            logger.error("PKCE Code Challenge check failed: malformed code_verifier")
+            return Provider._pkce_error("PKCE check failed")
+        if not _is_pkce_value(code_challenge):
+            logger.error("PKCE Code Challenge check failed: malformed code_challenge")
+            return Provider._pkce_error("PKCE check failed")
+
+        # Both values are pure ASCII now, so encoding cannot fail
+        _cc = b64e(hash_method(code_verifier.encode("ascii")).digest())
+        if not hmac.compare_digest(_cc, code_challenge.encode("ascii")):
+            logger.error("PKCE Code Challenge check failed")
+            return Provider._pkce_error("PKCE check failed")
         return True
+
+    @staticmethod
+    def _pkce_error(description):
+        # RFC 7636, section 4.6 and RFC 6749, section 5.2
+        err = TokenErrorResponse(error="invalid_grant", error_description=description)
+        return BadRequest(err.to_json(), content="application/json")
 
     def do_access_token_response(self, access_token, atinfo, state, refresh_token=None):
         _tinfo = {
@@ -543,15 +595,20 @@ class Provider(provider.Provider):
             return BadRequest(err.to_json(), content="application/json")
 
         authzreq = json.loads(_info["authzreq"])
-        if "code_verifier" in areq:
-            try:
-                _method = authzreq["code_challenge_method"]
-            except KeyError:
-                _method = "S256"
+        if "code_challenge" in authzreq:
+            # RFC 7636, section 4.6: a code bound to a challenge needs a matching verifier
+            if "code_verifier" not in areq:
+                logger.error("PKCE code_verifier missing")
+                return self._pkce_error("Missing code_verifier")
 
+            _method = authzreq.get("code_challenge_method", "S256")
             resp = self.verify_code_challenge(areq["code_verifier"], authzreq["code_challenge"], _method)
-            if resp:
+            if resp is not True:
                 return resp
+        elif "code_verifier" in areq:
+            # RFC 9700, section 2.1.1: prevent PKCE downgrade attacks
+            logger.error("PKCE code_verifier sent for a code issued without code_challenge")
+            return self._pkce_error("No PKCE code_challenge for this grant")
 
         if "state" in areq:
             if self.sdb[areq["code"]]["state"] != areq["state"]:

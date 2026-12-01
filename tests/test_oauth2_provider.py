@@ -707,6 +707,53 @@ class TestProvider:
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"
 
+    def _code_for_client1(self):
+        authreq = AuthorizationRequest(state="state", redirect_uri="http://example.com/authz", client_id="client1")
+        _sdb = self.provider.sdb
+        sid = _sdb.access_token.key(user="sub", areq=authreq)
+        access_grant = _sdb.access_token(sid=sid)
+        _sdb[sid] = {
+            "oauth_state": "authz",
+            "sub": "sub",
+            "authzreq": "",
+            "client_id": "client1",
+            "code": access_grant,
+            "code_used": False,
+            "redirect_uri": "http://example.com/authz",
+        }
+        return sid, access_grant
+
+    def test_token_endpoint_code_issued_to_other_client(self):
+        # RFC 6749, section 4.1.3: the code must have been issued to the authenticated client
+        sid, access_grant = self._code_for_client1()
+        areq = AccessTokenRequest(
+            code=access_grant, redirect_uri="http://example.com/authz", grant_type="authorization_code"
+        )
+        authn = "Basic Y2xpZW50Mjp2ZXJ5c2VjcmV0="  # client2
+
+        resp = self.provider.token_endpoint(request=areq.to_urlencoded(), authn=authn)
+
+        assert resp.status_code == 400
+        assert TokenErrorResponse().deserialize(resp.message, "json")["error"] == "invalid_grant"
+        assert self.provider.sdb[sid]["code_used"] is False
+
+    def test_token_endpoint_client_id_must_match_authenticated_client(self):
+        # Authenticated as client2 via HTTP Basic, while the body claims to be the code's owner client1
+        sid, access_grant = self._code_for_client1()
+        areq = AccessTokenRequest(
+            code=access_grant,
+            redirect_uri="http://example.com/authz",
+            client_id="client1",
+            grant_type="authorization_code",
+        )
+        authn = "Basic Y2xpZW50Mjp2ZXJ5c2VjcmV0="  # client2
+
+        resp = self.provider.token_endpoint(request=areq.to_urlencoded(), authn=authn)
+
+        assert resp.status_code == 401
+        assert TokenErrorResponse().deserialize(resp.message, "json")["error"] == "invalid_client"
+        assert self.provider.sdb[sid]["code_used"] is False
+
     def test_token_endpoint_client_credentials(self):
         authreq = AuthorizationRequest(state="state", redirect_uri="http://example.com/authz", client_id="client1")
 

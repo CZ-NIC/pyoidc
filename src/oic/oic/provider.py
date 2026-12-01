@@ -54,7 +54,7 @@ from oic.utils.http_util import (
 from oic.utils.jwt import JWT
 from oic.utils.keyio import KEYS, KeyBundle, KeyJar, dump_jwks, key_export
 from oic.utils.sanitize import sanitize
-from oic.utils.sdb import AccessCodeUsed, ExpiredToken, WrongTokenType, session_get
+from oic.utils.sdb import AccessCodeUsed, ExpiredToken, WrongClient, WrongTokenType, session_get
 from oic.utils.session_backend import AuthnEvent
 from oic.utils.settings import OicProviderSettings, PyoidcSettings
 from oic.utils.template_render import render_template
@@ -992,6 +992,9 @@ class Provider(AProvider):
             return error_response("invalid_grant", descr="Refresh token is expired")
         except WrongTokenType:
             return error_response("invalid_grant", descr="Not a refresh token")
+        except WrongClient:
+            logger.error("Refresh token was issued to another client")
+            return error_response("invalid_grant", descr="Invalid refresh token")
 
         if "openid" in _info["scope"] and "authn_event" in _info:
             userinfo = self.userinfo_in_id_token_claims(_info)

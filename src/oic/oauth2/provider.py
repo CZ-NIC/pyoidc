@@ -970,12 +970,24 @@ class Provider:
 
         logger.debug("AccessTokenRequest: %s", sanitize(areq))
 
+        # Verify authenticated client_id matches the client_id claimed in request
+        if "client_id" in areq and areq["client_id"] != client_id:
+            logger.error("client_id in the request does not match the authenticated client")
+            error = TokenErrorResponse(error="invalid_client", error_description="client_id mismatch")
+            return Unauthorized(error.to_json(), content="application/json")
+
         # `code` is not mandatory for all requests
         if "code" in areq:
             try:
                 _info = self.sdb[areq["code"]]
             except KeyError:
                 logger.error("Code not present in SessionDB")
+                error = TokenErrorResponse(error="invalid_grant", error_description="Invalid code.")
+                return BadRequest(error.to_json(), content="application/json")
+
+            # RFC 6749, section 4.1.3: the code must have been issued to the authenticated client
+            if _info.get("client_id") != client_id:
+                logger.error("Code was issued to another client")
                 error = TokenErrorResponse(error="invalid_grant", error_description="Invalid code.")
                 return BadRequest(error.to_json(), content="application/json")
 

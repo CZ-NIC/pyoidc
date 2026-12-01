@@ -55,6 +55,10 @@ class UnknownToken(Exception):
     pass
 
 
+class WrongClient(Exception):
+    """The token was issued to another client."""
+
+
 def pairwise_id(sub, sector_identifier, seed):
     return hashlib.sha256(("{}{}{}".format(sub, sector_identifier, seed)).encode("utf-8")).hexdigest()
 
@@ -690,6 +694,7 @@ class SessionDB:
         :return: Dictionary with session info
         :raises: ExpiredToken for invalid refresh token
                  WrongTokenType for wrong token type
+                 WrongClient if the refresh token was issued to another client
         """
         # assert that it is a refresh token and that it is valid
         if self._refresh_db:
@@ -730,6 +735,9 @@ class SessionDB:
             except KeyError:
                 # Session is cleared, use the storage in token factory
                 dic = self.token_factory["refresh_token"].token_storage[sid]
+            # RFC 6749, section 6: check before the current access token gets invalidated
+            if dic.get("client_id") != client_id:
+                raise WrongClient
             access_token = self.access_token(sid=sid, sinfo=dic)
 
             try:
