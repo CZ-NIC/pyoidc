@@ -40,6 +40,7 @@ The format is based on the [KeepAChangeLog] project.
 - [#897]: End Session endpoint verifies id token hint against incorrect issuer
 - [#907]: LogoutToken accepts extra members in the `events` claim
 - [#910]: Reject relative (non-absolute), malformed and unsafe-scheme redirect_uris and post_logout_redirect_uris during client registration
+- [#911]: Reject missing redirect_uri in token requests
 - [#912]: Error description hardening
 - [#914]: The extension provider answered an unknown or used authorization code, and failed client authentication at
   the introspection and revocation endpoints, with HTTP 200 (the `status` argument of `Response` was ignored); a wrong
@@ -52,6 +53,7 @@ The format is based on the [KeepAChangeLog] project.
 [#905]: https://github.com/CZ-NIC/pyoidc/pull/905
 [#907]: https://github.com/CZ-NIC/pyoidc/pull/907
 [#910]: https://github.com/CZ-NIC/pyoidc/pull/910
+[#911]: https://github.com/CZ-NIC/pyoidc/pull/911
 [#912]: https://github.com/CZ-NIC/pyoidc/pull/912
 [#913]: https://github.com/CZ-NIC/pyoidc/pull/913
 [#914]: https://github.com/CZ-NIC/pyoidc/pull/914
