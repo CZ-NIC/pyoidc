@@ -497,6 +497,7 @@ class TestProvider:
         assert resp.status_code == 400
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_request"
+        assert atr["error_description"] == "Missing redirect_uri"
         assert _sdb[sid]["code_used"] is False
 
     def test_token_endpoint_no_redirect_uri_in_authz_request(self):
