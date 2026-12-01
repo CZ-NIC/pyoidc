@@ -551,6 +551,10 @@ def _assert_token(resp):
 
 
 class _SessionHelper:
+    @pytest.fixture(autouse=True)
+    def create_provider(self, provider):
+        self.provider = provider
+
     def _make_code(self, **authzreq_extra):
         """Store a session as the authorization endpoint would and return (sid, code).
 
@@ -596,10 +600,6 @@ class _SessionHelper:
 
 class TestPKCE(_SessionHelper):
     """PKCE (RFC 7636) handling at the token endpoint of oic.extension.provider.Provider."""
-
-    @pytest.fixture(autouse=True)
-    def create_provider(self, provider):
-        self.provider = provider
 
     # --- PKCE bypass and broken success path ---
 
@@ -768,10 +768,6 @@ class TestPKCE(_SessionHelper):
 
 class TestClientBinding(_SessionHelper):
     """A code may only be redeemed by the client it was issued to (RFC 6749, section 4.1.3)."""
-
-    @pytest.fixture(autouse=True)
-    def create_provider(self, provider):
-        self.provider = provider
 
     def _token_as_a1b2c3(self, code, **extra):
         areq = AccessTokenRequest(
