@@ -15,7 +15,7 @@ from http.cookies import SimpleCookie
 from typing import Any
 from urllib.parse import ParseResult, parse_qs, unquote, urlencode, urljoin, urlparse
 
-from jwkest import b64d, jwe, jws, safe_str_cmp
+from jwkest import Invalid, b64d, jwe, jws, safe_str_cmp
 from jwkest.jwe import JWE, JWEException, NotSupportedAlgorithm
 from jwkest.jwk import SYMKey
 from jwkest.jws import NoSuitableSigningKeys, alg2keytype
@@ -26,7 +26,7 @@ from oic.exception import FailedAuthentication, InvalidRequest, MessageException
 from oic.oauth2 import compact, error_response, redirect_authz_error
 from oic.oauth2.base import PBase
 from oic.oauth2.exception import CapabilitiesMisMatch, VerificationError
-from oic.oauth2.message import Message, by_schema
+from oic.oauth2.message import Message, MissingSigningKey, by_schema
 from oic.oauth2.provider import DELIM, STR, Endpoint
 from oic.oauth2.provider import Provider as AProvider
 from oic.oic import PREFERENCE2PROVIDER, PROVIDER_DEFAULT, Server, claims_match, scope2claims
@@ -2135,7 +2135,11 @@ class Provider(AProvider):
         sid = ""
 
         if "id_token_hint" in esr:
-            id_token_hint = IdToken().from_jwt(esr["id_token_hint"], keyjar=self.keyjar, verify=True)
+            try:
+                id_token_hint = IdToken().from_jwt(esr["id_token_hint"], keyjar=self.keyjar, verify=True)
+            except (Invalid, MessageException, MissingSigningKey) as err:
+                logger.warning("Verification error on id_token_hint: %s", err)
+                return error_response("invalid_request", "Bad Id Token hint")
             far_away = 86400 * 30  # 30 days
 
             if client_id:

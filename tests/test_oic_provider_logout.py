@@ -311,12 +311,16 @@ class TestProvider:
         assert jwt_info["client_id"] == "number5"
         assert jwt_info["redirect_uri"] == "https://example.com/post_logout"
 
+    def _sign_id_token(self, id_token):
+        issuer_key = KEYJAR.keys_by_alg_and_usage(issuer=SERVER_INFO["issuer"], alg="RS256", usage="sig")
+        return id_token.to_jwt(key=issuer_key, algorithm="RS256")
+
     def test_end_session_endpoint_with_wrong_cookie(self):
         # Need cookie and ID Token to figure this out
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])  # verify we got valid session
 
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = self._sign_id_token(id_token)
         cookie = self._create_cookie("diggins", "number5")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}), cookie=cookie)
@@ -331,7 +335,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = self._sign_id_token(id_token)
         cookie = self._create_cookie("diggins", "number5")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}), cookie=cookie)
@@ -346,7 +350,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = self._sign_id_token(id_token)
         # Wrong client_id
         cookie = self._create_cookie("username", "a1b2c3")
 
@@ -391,7 +395,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = self._sign_id_token(id_token)
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}))
 
@@ -404,6 +408,32 @@ class TestProvider:
         assert jwt_info["uid"] == "username"
         assert jwt_info["client_id"] == "number5"
         assert jwt_info["redirect_uri"] == "https://example.com/post_logout"
+
+    def test_end_session_endpoint_rejects_unsigned_id_token_hint(self):
+        id_token = self._auth_with_id_token()
+        assert session_get(self.provider.sdb, "sub", id_token["sub"])
+
+        id_token_hint = id_token.to_jwt(algorithm="none")
+
+        resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}))
+
+        assert isinstance(resp, Response)
+        assert resp.status_code == 400
+        _err = ErrorResponse().from_json(resp.message)
+        assert _err["error"] == "invalid_request"
+        assert _err["error_description"] == "Bad Id Token hint"
+
+    def test_end_session_endpoint_rejects_plain_json_id_token_hint(self):
+        id_token = self._auth_with_id_token()
+        assert session_get(self.provider.sdb, "sub", id_token["sub"])
+
+        resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token.to_json()}))
+
+        assert isinstance(resp, Response)
+        assert resp.status_code == 400
+        _err = ErrorResponse().from_json(resp.message)
+        assert _err["error"] == "invalid_request"
+        assert _err["error_description"] == "Bad Id Token hint"
 
     def test_end_session_endpoint_with_id_token_hint_only_signed(self):
         id_token = self._auth_with_id_token()
@@ -427,7 +457,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = self._sign_id_token(id_token)
         cookie = self._create_cookie("username", "number5")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}), cookie=cookie)
@@ -826,7 +856,7 @@ class TestProvider:
         # add another aud and an azp.
         id_token["azp"] = id_token["aud"][0]
         id_token["aud"].append("foobar")
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = self._sign_id_token(id_token)
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}))
 
@@ -837,7 +867,7 @@ class TestProvider:
         assert session_get(self.provider.sdb, "sub", id_token["sub"])  # verify we got valid session
 
         # add another aud and an azp.
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = self._sign_id_token(id_token)
 
         # Mess with the session DB
         _sid = list(self.provider.sdb._db.storage.keys())[0]

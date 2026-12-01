@@ -345,7 +345,13 @@ class Consumer(Client):
         _log_info = logger.info
         # Might be an error response
         _log_info("Expect Authorization Response")
-        aresp = self.parse_response(AuthorizationResponse, info=query, sformat="urlencoded", keyjar=self.keyjar)
+        aresp = self.parse_response(
+            AuthorizationResponse,
+            info=query,
+            sformat="urlencoded",
+            keyjar=self.keyjar,
+            **kwargs,
+        )
         if isinstance(aresp, ErrorResponse):
             _log_info("ErrorResponse: {}".format(sanitize(aresp)))
             raise AuthzError(aresp.get("error"), aresp)

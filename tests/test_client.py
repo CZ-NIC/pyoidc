@@ -1,22 +1,32 @@
 import base64
 import json
 import os
+import time
 from unittest.mock import Mock, patch
 from urllib.parse import quote_plus
 
 import pytest
 from jwkest import as_bytes, b64e
-from jwkest.jwk import SYMKey, rsa_load
+from jwkest.jwk import RSAKey, SYMKey, rsa_load
 from jwkest.jws import JWS
 from jwkest.jwt import JWT
 
+from oic.exception import FailedAuthentication
 from oic.extension.provider import Provider
 from oic.oauth2 import Client
 from oic.oauth2.grant import Grant
-from oic.oauth2.message import AccessTokenRequest, AccessTokenResponse, AuthorizationResponse, ResourceRequest
+from oic.oauth2.message import (
+    AccessTokenRequest,
+    AccessTokenResponse,
+    AuthorizationResponse,
+    RefreshAccessTokenRequest,
+    ResourceRequest,
+)
 from oic.oic import JWT_BEARER
+from oic.oic.message import AuthnToken
 from oic.utils.authn.authn_context import AuthnBroker
 from oic.utils.authn.client import (
+    AuthnFailure,
     BearerBody,
     BearerHeader,
     ClientSecretBasic,
@@ -29,7 +39,7 @@ from oic.utils.authn.client import (
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import Implicit
 from oic.utils.http_util import Response
-from oic.utils.keyio import KeyBundle
+from oic.utils.keyio import KeyBundle, KeyJar
 
 BASE_PATH = os.path.abspath(os.path.dirname(__file__))
 
@@ -322,3 +332,157 @@ class TestPKCE:
         assert isinstance(resp, Response)
         assert resp.info()["status_code"] == 400
         assert json.loads(resp.message)["error"] == "invalid_grant"
+
+
+class TestJWSAuthnMethodVerify:
+    @staticmethod
+    def _make_unsigned_jwt(payload):
+        def _b64u(data):
+            return (
+                base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode()
+            )
+
+        return f"{_b64u({'alg': 'none', 'typ': 'JWT'})}.{_b64u(payload)}."
+
+    def _make_provider(self, session_db_factory):
+        raw_rsa = rsa_load(os.path.join(BASE_PATH, "data", "keys", "rsa.key"))
+        rsa_key = RSAKey(key=raw_rsa, use="sig")
+        sym_key = SYMKey(key="client-secret-value", use="sig")
+
+        keyjar = KeyJar()
+        keyjar["client_pkjwt"] = [KeyBundle([{"kty": "RSA", "key": raw_rsa, "use": "sig"}])]
+        keyjar["client_secretjwt"] = [KeyBundle([{"kty": "oct", "key": b"client-secret-value", "use": "sig"}])]
+        keyjar["client_basic"] = [KeyBundle([{"kty": "oct", "key": b"client-secret-value", "use": "sig"}])]
+
+        cdb = {
+            "client_pkjwt": {
+                "client_id": "client_pkjwt",
+                "token_endpoint_auth_method": "private_key_jwt",
+            },
+            "client_secretjwt": {
+                "client_id": "client_secretjwt",
+                "client_secret": "client-secret-value",
+                "token_endpoint_auth_method": "client_secret_jwt",
+            },
+            "client_basic": {
+                "client_id": "client_basic",
+                "client_secret": "client-secret-value",
+                "token_endpoint_auth_method": "client_secret_basic",
+            },
+        }
+        authn_broker = AuthnBroker()
+        authn_broker.add("UNDEFINED", DummyAuthn(None, "username"))
+        prov = Provider(
+            "https://op.example",
+            session_db_factory("https://op.example"),
+            cdb,
+            authn_broker,
+            Implicit(),
+            verify_client,
+            keyjar=keyjar,
+            baseurl="https://op.example",
+        )
+        return prov, rsa_key, sym_key
+
+    def test_verify_client_rejects_alg_none_private_key_jwt(self, session_db_factory):
+        prov, _, _ = self._make_provider(session_db_factory)
+        now = int(time.time())
+        assertion = self._make_unsigned_jwt(
+            {
+                "iss": "client_pkjwt",
+                "sub": "client_pkjwt",
+                "aud": ["https://op.example/token"],
+                "jti": "jti-1",
+                "exp": now + 300,
+                "iat": now,
+            }
+        )
+        areq = AccessTokenRequest(
+            grant_type="authorization_code",
+            code="dummy",
+            redirect_uri="https://rp.example/cb",
+            client_assertion_type=JWT_BEARER,
+            client_assertion=assertion,
+        )
+        with pytest.raises(AuthnFailure):
+            verify_client(prov, areq, authn="")
+
+    def test_verify_client_rejects_alg_none_refresh_request(self, session_db_factory):
+        prov, _, _ = self._make_provider(session_db_factory)
+        now = int(time.time())
+        assertion = self._make_unsigned_jwt(
+            {
+                "iss": "client_basic",
+                "sub": "client_basic",
+                "aud": ["https://op.example/token"],
+                "jti": "jti-2",
+                "exp": now + 300,
+                "iat": now,
+            }
+        )
+        rreq = RefreshAccessTokenRequest(
+            grant_type="refresh_token",
+            refresh_token="dummy",
+            client_assertion_type=JWT_BEARER,
+            client_assertion=assertion,
+        )
+        with pytest.raises(AuthnFailure):
+            verify_client(prov, rreq, authn="")
+
+    def test_verify_client_enforces_auth_method_on_refresh_request(self, session_db_factory):
+        prov, _, sym_key = self._make_provider(session_db_factory)
+        now = int(time.time())
+        signed = AuthnToken(
+            iss="client_basic",
+            sub="client_basic",
+            aud=["https://op.example/token"],
+            jti="jti-3",
+            exp=now + 300,
+            iat=now,
+        ).to_jwt(key=[sym_key], algorithm="HS256")
+        rreq = RefreshAccessTokenRequest(
+            grant_type="refresh_token",
+            refresh_token="dummy",
+            client_assertion_type=JWT_BEARER,
+            client_assertion=signed,
+        )
+        with pytest.raises(FailedAuthentication):
+            verify_client(prov, rreq, authn="")
+
+    def test_verify_client_accepts_valid_signed_assertions(self, session_db_factory):
+        prov, rsa_key, sym_key = self._make_provider(session_db_factory)
+        now = int(time.time())
+
+        pk_assertion = AuthnToken(
+            iss="client_pkjwt",
+            sub="client_pkjwt",
+            aud=["https://op.example/token"],
+            jti="jti-4",
+            exp=now + 300,
+            iat=now,
+        ).to_jwt(key=[rsa_key], algorithm="RS256")
+        areq_pk = AccessTokenRequest(
+            grant_type="authorization_code",
+            code="dummy",
+            redirect_uri="https://rp.example/cb",
+            client_assertion_type=JWT_BEARER,
+            client_assertion=pk_assertion,
+        )
+        assert verify_client(prov, areq_pk, authn="") == "client_pkjwt"
+
+        hs_assertion = AuthnToken(
+            iss="client_secretjwt",
+            sub="client_secretjwt",
+            aud=["https://op.example/token"],
+            jti="jti-5",
+            exp=now + 300,
+            iat=now,
+        ).to_jwt(key=[sym_key], algorithm="HS256")
+        areq_hs = AccessTokenRequest(
+            grant_type="authorization_code",
+            code="dummy",
+            redirect_uri="https://rp.example/cb",
+            client_assertion_type=JWT_BEARER,
+            client_assertion=hs_assertion,
+        )
+        assert verify_client(prov, areq_hs, authn="") == "client_secretjwt"

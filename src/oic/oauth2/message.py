@@ -615,24 +615,27 @@ class Message(MutableMapping):
 
                 logger.debug("Raw JSON: %s", sanitize(jso))
                 logger.debug("JWS header: %s", sanitize(_header))
-                if _header["alg"] == "none":
-                    pass
-                elif verify:
-                    if keyjar:
-                        key = self.get_verify_keys(keyjar, key, jso, _header, _jw, **kwargs)
-
-                    if "alg" in _header and _header["alg"] != "none":
-                        if not key:
-                            raise MissingSigningKey("alg={}".format(_header["alg"]))
-
-                    logger.debug("Found signing key.")
-                    try:
-                        _jw.verify_compact(txt, key)
-                    except NoSuitableSigningKeys:
+                if verify:
+                    if _header.get("alg") == "none":
+                        if (kwargs.get("algs") or {}).get("sign") != "none":
+                            raise WrongSigningAlgorithm("Algorithm 'none' is not allowed when verify=True")
+                    else:
                         if keyjar:
-                            update_keyjar(keyjar)
                             key = self.get_verify_keys(keyjar, key, jso, _header, _jw, **kwargs)
+
+                        if not key:
+                            raise MissingSigningKey("alg={}".format(_header.get("alg")))
+
+                        logger.debug("Found signing key.")
+                        try:
                             _jw.verify_compact(txt, key)
+                        except NoSuitableSigningKeys:
+                            if keyjar:
+                                update_keyjar(keyjar)
+                                key = self.get_verify_keys(keyjar, key, jso, _header, _jw, **kwargs)
+                                _jw.verify_compact(txt, key)
+                            else:
+                                raise
             except Exception:
                 raise
             else:

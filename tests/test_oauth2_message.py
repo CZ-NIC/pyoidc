@@ -29,6 +29,7 @@ from oic.oauth2.message import (
     RefreshAccessTokenRequest,
     ROPCAccessTokenRequest,
     TokenErrorResponse,
+    WrongSigningAlgorithm,
     json_deserializer,
     json_serializer,
     sp_sep_list_deserializer,
@@ -211,6 +212,24 @@ class TestMessage:
                 "opt_int",
             ],
         )
+
+    def test_from_jwt_rejects_alg_none_when_verify_true(self):
+        item = DummyMessage(req_str="Fair", req_str_list=["spike", "lee"])
+        unsigned = item.to_jwt(algorithm="none")
+
+        with pytest.raises(WrongSigningAlgorithm):
+            DummyMessage().from_jwt(unsigned, key=[SYMKey(key="A1B2C3D4")], verify=True)
+
+        with pytest.raises(WrongSigningAlgorithm):
+            DummyMessage().from_jwt(unsigned, verify=True, algs={})
+
+        # Explicitly opted-in alg=none via algs={"sign": "none"} still works
+        parsed_opt_in = DummyMessage().from_jwt(unsigned, verify=True, algs={"sign": "none"})
+        assert parsed_opt_in["req_str"] == "Fair"
+
+        # verify=False still parses alg=none
+        parsed_unverified = DummyMessage().from_jwt(unsigned, verify=False)
+        assert parsed_unverified["req_str"] == "Fair"
 
     def test_verify(self):
         _dict = {

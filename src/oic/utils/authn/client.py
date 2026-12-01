@@ -6,9 +6,14 @@ from jwkest import Invalid, MissingKey, as_bytes
 from jwkest.jws import alg2keytype
 
 from oic import rndstr
-from oic.exception import FailedAuthentication, NotForMe, UnknownAssertionType
+from oic.exception import FailedAuthentication, MessageException, NotForMe, UnknownAssertionType
 from oic.oauth2 import AccessTokenRequest
-from oic.oauth2.message import SINGLE_OPTIONAL_STRING, VREQUIRED
+from oic.oauth2.message import (
+    SINGLE_OPTIONAL_STRING,
+    VREQUIRED,
+    MissingSigningKey,
+    RefreshAccessTokenRequest,
+)
 from oic.oic import DEF_SIGN_ALG, JWT_BEARER
 from oic.oic.message import AuthnToken
 from oic.utils.keyio import check_key_availability
@@ -342,7 +347,7 @@ class JWSAuthnMethod(ClientAuthnMethod):
             except KeyError:
                 argv = {}
             bjwt = AuthnToken().from_jwt(areq["client_assertion"], keyjar=self.cli.keyjar, **argv)
-        except (Invalid, MissingKey) as err:
+        except (Invalid, MissingKey, MessageException, MissingSigningKey) as err:
             logger.info("%s", sanitize(err))
             raise AuthnFailure("Could not verify client_assertion.") from None
 
@@ -363,10 +368,16 @@ class JWSAuthnMethod(ClientAuthnMethod):
         logger.debug("audience: %s, baseurl: %s", _aud, self.cli.baseurl)
 
         # figure out authn method
-        if alg2keytype(bjwt.jws_header["alg"]) == "oct":  # Symmetric key
+        _alg = bjwt.jws_header.get("alg") if getattr(bjwt, "jws_header", None) else None
+        if not _alg or _alg == "none":
+            raise AuthnFailure("Unsigned client_assertion is not allowed.")
+        _keytype = alg2keytype(_alg)
+        if _keytype == "oct":  # Symmetric key
             authn_method = "client_secret_jwt"
-        else:
+        elif _keytype in ("RSA", "EC"):
             authn_method = "private_key_jwt"
+        else:
+            raise AuthnFailure("Unsupported signing algorithm in client_assertion.")
 
         if isinstance(_aud, str):
             if not str(_aud).startswith(self.cli.baseurl):
@@ -501,7 +512,7 @@ def verify_client(inst, areq, authn, type_method=TYPE_METHOD):
         logger.error("Missing client authentication.")
         raise FailedAuthentication("Missing client authentication.")
 
-    if isinstance(areq, AccessTokenRequest):
+    if isinstance(areq, (AccessTokenRequest, RefreshAccessTokenRequest)):
         try:
             _method = inst.cdb[cid]["token_endpoint_auth_method"]
         except KeyError:
