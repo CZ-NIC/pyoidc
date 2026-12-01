@@ -775,6 +775,41 @@ class TestProvider:
             'Bearer realm="{}", error="invalid_token"'.format(self.provider.baseurl),
         ) in resp.headers
 
+    def test_userinfo_endpoint_invalid_token(self):
+        uir = UserInfoRequest(access_token="not-a-valid-token", schema="openid")
+        resp = self.provider.userinfo_endpoint(request=uir.to_urlencoded())
+
+        assert resp.status_code == 401
+        message = json.loads(resp.message)
+        assert message["error"] == "invalid_token"
+        assert message["error_description"] == "Invalid Token"
+        assert (
+            "WWW-Authenticate",
+            'Bearer realm="{}", error="invalid_token"'.format(self.provider.baseurl),
+        ) in resp.headers
+
+    def test_userinfo_endpoint_revoked(self):
+        self.cons.client_secret = "drickyoughurt"
+        self.cons.config["response_type"] = ["token"]
+        self.cons.config["request_method"] = "parameter"
+        state, location = self.cons.begin("openid", "token", path="http://localhost:8087")
+
+        resp = self.provider.authorization_endpoint(request=urlparse(location).query)
+        atr = AuthorizationResponse().deserialize(urlparse(resp.message).fragment, "urlencoded")
+        self.provider.sdb.revoke_token(atr["access_token"])
+
+        uir = UserInfoRequest(access_token=atr["access_token"], schema="openid")
+        resp = self.provider.userinfo_endpoint(request=uir.to_urlencoded())
+
+        assert resp.status_code == 401
+        message = json.loads(resp.message)
+        assert message["error"] == "invalid_token"
+        assert message["error_description"] == "Token is revoked"
+        assert (
+            "WWW-Authenticate",
+            'Bearer realm="{}", error="invalid_token"'.format(self.provider.baseurl),
+        ) in resp.headers
+
     def test_userinfo_endpoint_expired(self):
         self.cons.client_secret = "drickyoughurt"
         self.cons.config["response_type"] = ["token"]
@@ -1964,7 +1999,9 @@ class TestProvider:
         query = "=".join(["client_id", "123456789012"])
         resp = self.provider.read_registration(authn, query)
 
+        assert resp.headers[0][0] == "WWW-Authenticate"
         assert resp.status_code == 401
+        assert resp.headers[0][1].endswith('error="invalid_token"')
 
     def test_read_registration_wrong_rat(self):
         rr = RegistrationRequest(

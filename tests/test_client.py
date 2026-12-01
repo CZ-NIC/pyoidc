@@ -298,7 +298,7 @@ class TestPKCE:
         assert _prov.verify_code_challenge(cv, args["code_challenge"], "S256") is True
         resp = _prov.verify_code_challenge("XXX", args["code_challenge"])
         assert isinstance(resp, Response)
-        assert resp.info()["status_code"] == 401
+        assert resp.info()["status_code"] == 400
 
     def test_pkce_verify_512(self, session_db_factory):
         _cli = Client(config={"code_challenge": {"method": "S512", "length": 96}})
@@ -318,4 +318,4 @@ class TestPKCE:
         assert _prov.verify_code_challenge(cv, args["code_challenge"], "S512") is True
         resp = _prov.verify_code_challenge("XXX", args["code_challenge"])
         assert isinstance(resp, Response)
-        assert resp.info()["status_code"] == 401
+        assert resp.info()["status_code"] == 400

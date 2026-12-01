@@ -4,11 +4,11 @@ import json
 
 import pytest
 
-from oic.extension.message import TokenIntrospectionRequest
+from oic.extension.message import RegistrationRequest, TokenIntrospectionRequest, TokenRevocationRequest
 from oic.extension.provider import Provider
 from oic.oauth2.message import AccessTokenRequest, AuthorizationRequest
 from oic.utils.authn.authn_context import AuthnBroker
-from oic.utils.authn.client import verify_client
+from oic.utils.authn.client import AuthnFailure, BearerHeader, verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import Implicit
 from oic.utils.http_util import Response
@@ -126,3 +126,91 @@ class TestExtensionProviderErrorResponses:
         resp = self.provider.introspection_endpoint(request=req.to_urlencoded())
 
         _assert_error(resp, 401, "invalid_client")
+
+
+def _assert_challenge(resp, scheme, error=None):
+    """A 401 must carry a WWW-Authenticate challenge (RFC 6750, section 3 / RFC 6749, section 5.2)."""
+    assert resp.status_code == 401
+    challenges = [value for name, value in resp.headers if name == "WWW-Authenticate"]
+    assert len(challenges) == 1
+    assert challenges[0].startswith(scheme + " realm=")
+    if error is None:
+        assert "error=" not in challenges[0]
+    else:
+        assert 'error="{}"'.format(error) in challenges[0]
+
+
+class TestExtensionProviderChallenges:
+    @pytest.fixture(autouse=True)
+    def create_provider(self, session_db_factory):
+        authn_broker = AuthnBroker()
+        authn_broker.add("UNDEFINED", DummyAuthn(None))
+        self.provider = Provider(
+            "as",
+            session_db_factory(ISSUER),
+            dict(CDB),
+            authn_broker,
+            Implicit(),
+            verify_client,
+            client_authn_methods={"bearer_header": BearerHeader},
+        )
+        self.provider.baseurl = ISSUER
+
+    def test_introspection_failed_client_authentication_has_basic_challenge(self):
+        req = TokenIntrospectionRequest(token="whatever", client_id="client1", client_secret="wrong")
+
+        resp = self.provider.introspection_endpoint(request=req.to_urlencoded())
+
+        _assert_challenge(resp, "Basic")
+
+    def test_revocation_failed_client_authentication_has_basic_challenge(self):
+        req = TokenRevocationRequest(token="whatever", client_id="client1", client_secret="wrong")
+
+        resp = self.provider.revocation_endpoint(request=req.to_urlencoded())
+
+        _assert_error(resp, 401, "invalid_client")
+        _assert_challenge(resp, "Basic")
+
+    def test_registration_failed_authentication_has_bearer_challenge(self, monkeypatch):
+        def fail(*args, **kwargs):
+            raise AuthnFailure("denied")
+
+        self.provider.authn_at_registration = "bearer_header"
+        monkeypatch.setattr(self.provider, "verify_client", fail)
+        request = RegistrationRequest(redirect_uris=[REDIRECT_URI], response_types=["code"])
+
+        resp = self.provider.registration_endpoint(request=request.to_json(), environ={})
+
+        _assert_challenge(resp, "Bearer", "invalid_token")
+
+    def test_client_info_missing_client_id_is_bad_request(self):
+        resp = self.provider.client_info_endpoint(method="GET", query="", environ={}, request="")
+
+        assert resp.status_code == 400
+
+    def test_client_info_unknown_client_has_bearer_challenge(self):
+        resp = self.provider.client_info_endpoint(method="GET", query="client_id=unknown", environ={}, request="")
+
+        _assert_challenge(resp, "Bearer", "invalid_token")
+
+    @pytest.mark.parametrize("environ", [{}, {"HTTP_AUTHORIZATION": "Basic Zm9vOmJhcg=="}])
+    def test_client_info_failed_authentication_has_bearer_challenge(self, environ):
+        resp = self.provider.client_info_endpoint(method="GET", query="client_id=client1", environ=environ, request="")
+
+        _assert_challenge(resp, "Bearer", "invalid_token")
+
+    def test_client_info_delete_of_vanished_client_has_bearer_challenge(self):
+        class VanishingCdb(dict):
+            def __delitem__(self, key):
+                raise KeyError(key)
+
+        self.provider.cdb = VanishingCdb(CDB)
+
+        resp = self.provider.client_info_endpoint(
+            method="DELETE",
+            query="client_id=client1",
+            environ={"HTTP_AUTHORIZATION": "Bearer token"},
+            request="",
+        )
+
+        _assert_challenge(resp, "Bearer", "invalid_token")

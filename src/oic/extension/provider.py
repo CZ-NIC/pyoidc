@@ -512,8 +512,8 @@ class Provider(provider.Provider):
         _cc = b64e(_h)
         if _cc.decode("ascii") != code_challenge:
             logger.error("PCKE Code Challenge check failed")
-            err = TokenErrorResponse(error="invalid_request", error_description="PCKE check failed")
-            return Response(err.to_json(), content="application/json", status_code=401)
+            err = TokenErrorResponse(error="invalid_grant", error_description="PCKE check failed")
+            return BadRequest(err.to_json(), content="application/json")
         return True
 
     def do_access_token_response(self, access_token, atinfo, state, refresh_token=None):

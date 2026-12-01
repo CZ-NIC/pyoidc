@@ -33,6 +33,7 @@ The format is based on the [KeepAChangeLog] project.
   for an expired or wrong-type refresh token (it returned `invalid_request` or `access_denied`). A missing or non-Bearer
   `Authorization` header at the userinfo and client read endpoints returns a 401 challenge instead of 400
   `invalid_request`; a missing `client_id` at the client read endpoint returns 400 `invalid_request`.
+  A failed PKCE check at the extension provider returns 400 `invalid_grant` instead of 401 `invalid_request`.
 
 ### Fixed
 
