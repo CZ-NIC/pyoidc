@@ -9,6 +9,8 @@ The format is based on the [KeepAChangeLog] project.
 
 ### Added
 - [#910]: Add `OicProviderSettings.native_redirect_schemes` to allow extra custom URI schemes for native clients
+- [GHSA-prfp-w4rg-5479]: Add `ClientSettings.webfinger_allow_private_hosts` to allow WebFinger discovery against
+  non-public hosts
 
 ### Changed
 - [#905]: Drop Python 3.9
@@ -37,6 +39,11 @@ The format is based on the [KeepAChangeLog] project.
 
 ### Fixed
 
+- [GHSA-prfp-w4rg-5479]: WebFinger discovery allowed server-side request forgery. `WebFinger.discovery_query` now refuses
+  hosts resolving to non-public (loopback, private, link-local, ...) addresses, for the WebFinger endpoint, every
+  redirect hop and the returned issuer. Redirects are followed manually (HTTPS only, at most 5) instead of by `requests`,
+  and the redirect location is now fetched as a URL rather than re-queried as a resource.
+  Set `ClientSettings.webfinger_allow_private_hosts` to discover providers on private networks.
 - [#897]: End Session endpoint verifies id token hint against incorrect issuer
 - [#907]: LogoutToken accepts extra members in the `events` claim
 - [#910]: Reject relative (non-absolute), malformed and unsafe-scheme redirect_uris and post_logout_redirect_uris during client registration
@@ -48,6 +55,7 @@ The format is based on the [KeepAChangeLog] project.
   The 401 `invalid_client` responses carry a `WWW-Authenticate: Basic` header (RFC 6749, section 5.2), and the 401
   responses of the registration and userinfo endpoints a `WWW-Authenticate: Bearer` header (RFC 6750, section 3).
 
+[GHSA-prfp-w4rg-5479]: https://github.com/CZ-NIC/pyoidc/security/advisories/GHSA-prfp-w4rg-5479
 [#896]: https://github.com/CZ-NIC/pyoidc/pull/896
 [#897]: https://github.com/CZ-NIC/pyoidc/pull/897
 [#905]: https://github.com/CZ-NIC/pyoidc/pull/905

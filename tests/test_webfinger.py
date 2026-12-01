@@ -1,8 +1,16 @@
 # pylint: disable=no-self-use,missing-docstring
 
+import ipaddress
 import json
+import socket
+from unittest import mock
 
-from oic.utils.webfinger import OIC_ISSUER, URINormalizer, WebFinger
+import pytest
+import responses
+
+from oic.oic import Client
+from oic.utils.settings import OicClientSettings
+from oic.utils.webfinger import OIC_ISSUER, URINormalizer, WebFinger, WebFingerError
 
 __author__ = "rolandh"
 
@@ -165,3 +173,119 @@ class TestWebFinger:
 
         _resp = json.loads(resp)
         assert _resp["dummy"] == "foo"
+
+
+def _addrinfo(address):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    return [(family, socket.SOCK_STREAM, 6, "", (address, 443))]
+
+
+PUBLIC = {"example.com": "93.184.215.14", "op.example.com": "93.184.215.15", "other.example.org": "93.184.215.16"}
+
+
+def _fake_getaddrinfo(host, port, *args, **kwargs):
+    if host in PUBLIC:
+        return _addrinfo(PUBLIC[host])
+    if host == "internal.example.com":
+        return _addrinfo("10.0.0.1")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        raise socket.gaierror("unknown host") from None
+    return _addrinfo(host)
+
+
+JRD_OK = {
+    "subject": "acct:foo@example.com",
+    "links": [{"rel": OIC_ISSUER, "href": "https://op.example.com/"}],
+}
+WF_QUERY = "https://example.com/.well-known/webfinger"
+
+
+class TestWebFingerDiscovery:
+    @pytest.fixture(autouse=True)
+    def fake_dns(self):
+        with mock.patch("socket.getaddrinfo", side_effect=_fake_getaddrinfo):
+            yield
+
+    @pytest.fixture
+    def wf(self):
+        return WebFinger(OIC_ISSUER, httpd=Client())
+
+    def test_discovery(self, wf):
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, WF_QUERY, json=JRD_OK)
+            assert wf.discovery_query("foo@example.com") == "https://op.example.com/"
+
+    @pytest.mark.parametrize(
+        "resource",
+        [
+            "acct:victim@127.0.0.1:8080",
+            "acct:victim@169.254.169.254",
+            "acct:victim@[::1]",
+            "acct:victim@[::ffff:127.0.0.1]",
+            "acct:victim@internal.example.com",
+            "acct:victim@unresolvable.invalid",
+            "https://10.1.2.3/foo",
+        ],
+    )
+    def test_discovery_blocks_private_host(self, wf, resource):
+        with responses.RequestsMock():  # Any request would fail the test
+            with pytest.raises(WebFingerError):
+                wf.discovery_query(resource)
+
+    def test_discovery_blocks_private_forced_host(self, wf):
+        with responses.RequestsMock():
+            with pytest.raises(WebFingerError):
+                wf.discovery_query("foo@example.com", host="127.0.0.1")
+
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://internal.example.com/",
+            "http://other.example.org/.well-known/webfinger",
+        ],
+    )
+    def test_discovery_blocks_unsafe_redirect(self, wf, location):
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, WF_QUERY, status=302, headers={"Location": location})
+            with pytest.raises(WebFingerError):
+                wf.discovery_query("foo@example.com")
+            assert len(rsps.calls) == 1
+
+    def test_discovery_follows_safe_redirect(self, wf):
+        target = "https://other.example.org/webfinger"
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, WF_QUERY, status=301, headers={"Location": target})
+            rsps.add(responses.GET, target, json=JRD_OK)
+            assert wf.discovery_query("foo@example.com") == "https://op.example.com/"
+
+    def test_discovery_redirect_limit(self, wf):
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, WF_QUERY, status=302, headers={"Location": WF_QUERY})
+            with pytest.raises(WebFingerError):
+                wf.discovery_query("foo@example.com")
+
+    @pytest.mark.parametrize("href", ["http://op.example.com/", "https://127.0.0.1/", "https://internal.example.com/"])
+    def test_discovery_blocks_unsafe_issuer(self, wf, href):
+        jrd = {"subject": "acct:foo@example.com", "links": [{"rel": OIC_ISSUER, "href": href}]}
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, WF_QUERY, json=jrd)
+            with pytest.raises(WebFingerError):
+                wf.discovery_query("foo@example.com")
+
+    def test_discovery_allow_private_hosts(self):
+        wf = WebFinger(OIC_ISSUER, httpd=Client(settings=OicClientSettings(webfinger_allow_private_hosts=True)))
+        jrd = {"subject": "acct:foo@127.0.0.1", "links": [{"rel": OIC_ISSUER, "href": "https://127.0.0.1/"}]}
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, "https://127.0.0.1/.well-known/webfinger", json=jrd)
+            assert wf.discovery_query("acct:foo@127.0.0.1") == "https://127.0.0.1/"
+
+    def test_discovery_allow_private_hosts_client(self):
+        client = Client(settings=OicClientSettings(webfinger_allow_private_hosts=True))
+        jrd = {"subject": "acct:foo@10.0.0.1", "links": [{"rel": OIC_ISSUER, "href": "https://10.0.0.1/"}]}
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, "https://10.0.0.1/.well-known/webfinger", json=jrd)
+            assert client.discover("foo@10.0.0.1") == "https://10.0.0.1/"

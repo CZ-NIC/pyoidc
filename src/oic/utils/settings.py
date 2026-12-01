@@ -63,6 +63,13 @@ class ClientSettings(PyoidcSettings):
     If not set, each client keeps its verifiers in its own in-memory dict.
     This is a live object, so it cannot be set from the environment.
     """
+    webfinger_allow_private_hosts: bool = False
+    """
+    Allow WebFinger discovery against hosts that resolve to non-public (loopback, private, link-local, reserved, ...)
+    addresses. This applies to the WebFinger endpoint, every redirect and the discovered issuer.
+    Only enable this when discovering providers on a private network and the identifiers are trusted,
+    as it otherwise allows server-side request forgery.
+    """
 
 
 class OauthClientSettings(ClientSettings):

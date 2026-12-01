@@ -1,5 +1,7 @@
 import json
 import os
+import socket
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -966,12 +968,13 @@ class TestOICConsumer:
             "links": [
                 {
                     "rel": "http://openid.net/specs/connect/1.0/issuer",
-                    "href": "https://localhost:8088/",
+                    "href": "https://op.example.com/",
                 }
             ],
         }
         principal = "foo@example.com"
-        with responses.RequestsMock() as rsps:
+        public_address = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
+        with responses.RequestsMock() as rsps, mock.patch("socket.getaddrinfo", return_value=public_address):
             rsps.add(
                 responses.GET,
                 "https://example.com/.well-known/webfinger"
@@ -979,7 +982,7 @@ class TestOICConsumer:
                 json=webfinger,
             )
             res = c.discover(principal)
-        assert res == "https://localhost:8088/"
+        assert res == "https://op.example.com/"
 
     def test_client_register(self):
         c = Consumer(None, None)
