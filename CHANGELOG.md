@@ -7,6 +7,8 @@ The format is based on the [KeepAChangeLog] project.
 
 ## Unreleased
 
+## 1.8.0 2026-12-01
+
 ### Added
 - [#910]: Add `OicProviderSettings.native_redirect_schemes` to allow extra custom URI schemes for native clients
 - [GHSA-prfp-w4rg-5479]: Add `ClientSettings.webfinger_allow_private_hosts` to allow WebFinger discovery against
