@@ -84,6 +84,9 @@ IGNORE = [
     "wf",
     "events",
     "message_factory",
+    "settings",
+    "code_verifiers",
+    "_own_code_verifier_store",
 ]
 
 CONSUMER_PREF_ARGS = [
@@ -185,6 +188,9 @@ class Consumer(Client):
         :param sid: Session identifier
         """
         for key, val in self.sdb[sid].items():
+            if key == "code_verifiers":
+                self._update_code_verifier(sid, val)
+                continue
             try:
                 _val = getattr(self, key)
             except AttributeError:
@@ -203,6 +209,9 @@ class Consumer(Client):
         :param sid: Session identifier
         """
         for key, val in self.sdb[sid].items():
+            if key == "code_verifiers":
+                self._update_code_verifier(sid, val)
+                continue
             setattr(self, key, val)
 
     def dictionary(self):
@@ -213,7 +222,12 @@ class Consumer(Client):
 
         :param sid: Session identifier
         """
-        self.sdb[sid] = self.dictionary()
+        res = self.dictionary()
+        # A store from the settings is shared already, only the in-memory one needs saving
+        if self._own_code_verifier_store and sid in self.code_verifiers:
+            res["code_verifiers"] = {sid: self.code_verifiers[sid]}
+
+        self.sdb[sid] = res
 
     def begin(self, scope="", response_type="", use_nonce=False, path="", prompt=None, **kwargs):  # noqa: C901 # was 20
         """Begin the OIDC flow.
@@ -254,17 +268,21 @@ class Consumer(Client):
 
         sid = stateID(path, self.seed)
         self.grant[sid] = self.grant_class(seed=self.seed)
+        # Before the backup, so that another instance can send the code_verifier
+        args = self.add_pkce_to_authorization_request(sid)
 
         self._backup(sid)
         self.sdb["seed:{}".format(self.seed)] = sid
         self.sso_db[sid] = {}
 
-        args = {
-            "client_id": self.client_id,
-            "state": sid,
-            "response_type": response_type,
-            "scope": scope,
-        }
+        args.update(
+            {
+                "client_id": self.client_id,
+                "state": sid,
+                "response_type": response_type,
+                "scope": scope,
+            }
+        )
         if prompt is not None:
             args["prompt"] = prompt
 
@@ -359,7 +377,7 @@ class Consumer(Client):
         _log_info = logger.info
         logger.debug("- authorization -")
 
-        # FIXME: This shouldn't be here... We should rather raise a sepcific Client error
+        # FIXME: This shouldn't be here... We should rather raise a specific Client error
         # That would simplify the return value of this function
         # and drop bunch of assertions from tests added in this commit.
         if not query:
@@ -478,6 +496,9 @@ class Consumer(Client):
             self._backup(session_state)
         else:
             self._backup(state)
+
+        # The verifier is used up, the saved copy of the state must not keep it
+        self._drop_saved_code_verifier(self.sdb, state)
 
         return resp
 
