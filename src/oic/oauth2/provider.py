@@ -922,6 +922,32 @@ class Provider:
         """Not implemented here."""
         return None
 
+    def invalid_token_response(self, error: str | None = "invalid_token", descr: str | None = None) -> Unauthorized:
+        """Build the 401 response for a missing or wrong bearer token.
+
+        RFC 6750, section 3: a 401 carries a `WWW-Authenticate: Bearer` challenge; `error` is left out (None) when
+        the request lacked any credentials. With `descr` the body is a JSON error response, otherwise it is empty.
+        """
+        challenge = 'Bearer realm="{}"'.format(self.baseurl or "token")
+        if error:
+            challenge += ', error="{}"'.format(error)
+        headers = [("WWW-Authenticate", challenge)]
+        if descr:
+            body = ErrorResponse(error=error, error_description=descr).to_json()
+            return Unauthorized(body, content="application/json", headers=headers)
+        return Unauthorized(headers=headers)
+
+    def invalid_client_response(self, err: Exception) -> Unauthorized:
+        """Build the 401 response for failed client authentication.
+
+        RFC 6749, section 5.2: the response MUST carry a `WWW-Authenticate` header when the client used the
+        `Authorization` header. Basic is the only scheme used there, so it is always offered (RFC 7235 asks for a
+        challenge on every 401).
+        """
+        error = TokenErrorResponse(error="invalid_client", error_description="{}".format(err))
+        challenge = ("WWW-Authenticate", 'Basic realm="{}", charset="UTF-8"'.format(self.baseurl or "token"))
+        return Unauthorized(error.to_json(), content="application/json", headers=[challenge])
+
     def token_endpoint(self, request="", authn="", dtype="urlencoded", **kwargs):
         """Provide clients with access tokens.
 
@@ -938,9 +964,9 @@ class Provider:
         try:
             client_id = self.client_authn(self, areq, authn)
         except (FailedAuthentication, AuthnFailure) as err:
+            # RFC 6749, section 5.2: client authentication failed
             logger.error("%s", err)
-            error = TokenErrorResponse(error="unauthorized_client", error_description="{}".format(err))
-            return Unauthorized(error.to_json(), content="application/json")
+            return self.invalid_client_response(err)
 
         logger.debug("AccessTokenRequest: %s", sanitize(areq))
 
@@ -950,8 +976,8 @@ class Provider:
                 _info = self.sdb[areq["code"]]
             except KeyError:
                 logger.error("Code not present in SessionDB")
-                error = TokenErrorResponse(error="unauthorized_client", error_description="Invalid code.")
-                return Unauthorized(error.to_json(), content="application/json")
+                error = TokenErrorResponse(error="invalid_grant", error_description="Invalid code.")
+                return BadRequest(error.to_json(), content="application/json")
 
             resp = self.token_scope_check(areq, _info)
             if resp:
@@ -960,18 +986,18 @@ class Provider:
             if "redirect_uri" in _info and areq["redirect_uri"] != _info["redirect_uri"]:
                 logger.error("Redirect_uri mismatch")
                 error = TokenErrorResponse(
-                    error="unauthorized_client",
+                    error="invalid_grant",
                     error_description="Redirect_uris do not match.",
                 )
-                return Unauthorized(error.to_json(), content="application/json")
+                return BadRequest(error.to_json(), content="application/json")
             if "state" in areq:
                 if _info["state"] != areq["state"]:
                     logger.error("State value mismatch")
                     error = TokenErrorResponse(
-                        error="unauthorized_client",
+                        error="invalid_grant",
                         error_description="State values do not match.",
                     )
-                    return Unauthorized(error.to_json(), content="application/json")
+                    return BadRequest(error.to_json(), content="application/json")
 
         # Propagate the client_id further
         areq.setdefault("client_id", client_id)
@@ -985,7 +1011,8 @@ class Provider:
         elif grant_type == "password":
             return self.password_grant_type(areq)
         else:
-            raise UnSupported("grant_type: {}".format(grant_type))
+            logger.error("Unsupported grant_type: %s", sanitize(grant_type))
+            return error_response("unsupported_grant_type", descr="Unsupported grant_type")
 
     def code_grant_type(self, areq):
         """Token authorization using Code Grant.
@@ -996,7 +1023,7 @@ class Provider:
             _tinfo = self.sdb.upgrade_to_token(areq["code"], issue_refresh=True)
         except AccessCodeUsed:
             error = TokenErrorResponse(error="invalid_grant", error_description="Access grant used")
-            return Unauthorized(error.to_json(), content="application/json")
+            return BadRequest(error.to_json(), content="application/json")
 
         logger.debug("_tinfo: %s", sanitize(_tinfo))
 

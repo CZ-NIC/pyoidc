@@ -23,7 +23,7 @@ from oic.oic import PREFERENCE2PROVIDER
 from oic.oic.provider import RegistrationEndpoint, secret
 from oic.utils import restrict
 from oic.utils.authn.client import AuthnFailure, UnknownAuthnMethod, get_client_id, valid_client_info
-from oic.utils.http_util import OAUTH2_NOCACHE_HEADERS, BadRequest, Forbidden, NoContent, Response, Unauthorized
+from oic.utils.http_util import OAUTH2_NOCACHE_HEADERS, BadRequest, Forbidden, NoContent, Response
 from oic.utils.keyio import KeyBundle, KeyJar
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed, AuthnEvent
@@ -426,7 +426,7 @@ class Provider(provider.Provider):
             try:
                 self.verify_client(kwargs["environ"], _request, self.authn_at_registration)
             except (AuthnFailure, UnknownAssertionType):
-                return Unauthorized()
+                return self.invalid_token_response()
 
         client_restrictions = {}  # type: ignore
         if "parsed_software_statement" in _request:
@@ -460,13 +460,13 @@ class Provider(provider.Provider):
             return BadRequest("Missing query component")
 
         if _id not in self.cdb:
-            return Unauthorized()
+            return self.invalid_token_response()
 
         # authenticated client
         try:
             self.verify_client(kwargs["environ"], kwargs["request"], "bearer_header", client_id=_id)
         except (AuthnFailure, UnknownAssertionType):
-            return Unauthorized()
+            return self.invalid_token_response()
 
         if method == "GET":
             return self.client_info(_id)
@@ -496,7 +496,7 @@ class Provider(provider.Provider):
             try:
                 del self.cdb[_id]
             except KeyError:
-                return Unauthorized()
+                return self.invalid_token_response()
             else:
                 return NoContent()
 
@@ -512,8 +512,8 @@ class Provider(provider.Provider):
         _cc = b64e(_h)
         if _cc.decode("ascii") != code_challenge:
             logger.error("PCKE Code Challenge check failed")
-            err = TokenErrorResponse(error="invalid_request", error_description="PCKE check failed")
-            return Response(err.to_json(), content="application/json", status_code=401)
+            err = TokenErrorResponse(error="invalid_grant", error_description="PCKE check failed")
+            return BadRequest(err.to_json(), content="application/json")
         return True
 
     def do_access_token_response(self, access_token, atinfo, state, refresh_token=None):
@@ -540,7 +540,7 @@ class Provider(provider.Provider):
             _info = self.sdb[areq["code"]]
         except KeyError:
             err = TokenErrorResponse(error="invalid_grant", error_description="Unknown access grant")
-            return Response(err.to_json(), content="application/json", status="401 Unauthorized")
+            return BadRequest(err.to_json(), content="application/json")
 
         authzreq = json.loads(_info["authzreq"])
         if "code_verifier" in areq:
@@ -556,8 +556,8 @@ class Provider(provider.Provider):
         if "state" in areq:
             if self.sdb[areq["code"]]["state"] != areq["state"]:
                 logger.error("State value mismatch")
-                err = TokenErrorResponse(error="unauthorized_client")
-                return Unauthorized(err.to_json(), content="application/json")
+                err = TokenErrorResponse(error="invalid_grant", error_description="State values do not match.")
+                return BadRequest(err.to_json(), content="application/json")
 
         resp = self.token_scope_check(areq, _info)
         if resp:
@@ -567,8 +567,8 @@ class Provider(provider.Provider):
         # verify that the one given here is the correct one.
         if "redirect_uri" in _info and areq["redirect_uri"] != _info["redirect_uri"]:
             logger.error("Redirect_uri mismatch")
-            err = TokenErrorResponse(error="unauthorized_client")
-            return Unauthorized(err.to_json(), content="application/json")
+            err = TokenErrorResponse(error="invalid_grant", error_description="Redirect_uris do not match.")
+            return BadRequest(err.to_json(), content="application/json")
 
         issue_refresh = False
         if "scope" in authzreq and "offline_access" in authzreq["scope"]:
@@ -579,7 +579,7 @@ class Provider(provider.Provider):
             _tinfo = self.sdb.upgrade_to_token(areq["code"], issue_refresh=issue_refresh)
         except AccessCodeUsed:
             err = TokenErrorResponse(error="invalid_grant", error_description="Access grant used")
-            return Response(err.to_json(), content="application/json", status="401 Unauthorized")
+            return BadRequest(err.to_json(), content="application/json")
 
         logger.debug("_tinfo: %s", _tinfo)
 
@@ -614,11 +614,11 @@ class Provider(provider.Provider):
             authn, authn_class_ref = self.pick_auth(areq, "any")
         except IndexError:
             err = TokenErrorResponse(error="invalid_grant")
-            return Unauthorized(err.to_json(), content="application/json")
+            return BadRequest(err.to_json(), content="application/json")
         identity, _ts = authn.authenticated_as(username=areq["username"], password=areq["password"])
         if identity is None:
             err = TokenErrorResponse(error="invalid_grant")
-            return Unauthorized(err.to_json(), content="application/json")
+            return BadRequest(err.to_json(), content="application/json")
         # We are returning a token
         areq["response_type"] = ["token"]
         authn_event = AuthnEvent(
@@ -667,10 +667,10 @@ class Provider(provider.Provider):
         """
         try:
             client_id = self.client_authn(self, req, authn)
-        except FailedAuthentication as err:
+        except (FailedAuthentication, AuthnFailure) as err:
+            # RFC 6749, section 5.2 (referenced by RFC 7009 and RFC 7662): client authentication failed
             logger.error("%s", err)
-            error = TokenErrorResponse(error="unauthorized_client", error_description="{}".format(err))
-            return Response(error.to_json(), content="application/json", status="401 Unauthorized")
+            return self.invalid_client_response(err)
 
         logger.debug("%s: %s requesting %s", endpoint, client_id, req.to_dict())
 

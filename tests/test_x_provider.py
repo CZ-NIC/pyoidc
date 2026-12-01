@@ -429,9 +429,10 @@ class TestProvider:
             token_type_hint="access_token",
         )
         resp = self.provider.introspection_endpoint(request=req.to_urlencoded())
-        assert resp
+        assert resp.status_code == 401
+        assert ("WWW-Authenticate", 'Basic realm="https://example.com/as", charset="UTF-8"') in resp.headers
         ti_resp = TokenIntrospectionResponse().deserialize(resp.message, "json")
-        assert ti_resp["error"] == "unauthorized_client"
+        assert ti_resp["error"] == "invalid_client"
 
     def test_token_revocation_and_introspection(self):
         authreq = AuthorizationRequest(state="state", redirect_uri="http://example.com/authz", client_id="client1")
@@ -501,6 +502,7 @@ class TestProvider:
         areq["client_id"] = "client1"  # Token endpoint would fill that in based on client_authn
         resp = self.provider.password_grant_type(areq)
 
+        assert resp.status_code == 400
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"
 
@@ -512,5 +514,6 @@ class TestProvider:
         areq["client_id"] = "client1"  # Token endpoint would fill that in based on client_authn
         resp = self.provider.password_grant_type(areq)
 
+        assert resp.status_code == 400
         atr = TokenErrorResponse().deserialize(resp.message, "json")
         assert atr["error"] == "invalid_grant"

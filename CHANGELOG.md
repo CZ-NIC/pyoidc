@@ -24,6 +24,16 @@ The format is based on the [KeepAChangeLog] project.
   `mailto` or `ftp` are always rejected. Native clients using the out-of-band `urn:ietf:wg:oauth:2.0:oob` redirect are
   therefore rejected by default; the workaround is to allowlist `urn`, which allows all `urn:` URIs. `Provider.verify_redirect_uris` is no longer a staticmethod.
 - [#913]: Clients configured with `code_challenge` now keep the PKCE `code_verifier` and send it with the access token request
+- [#914]: The token endpoint now uses the error codes of RFC 6749, section 5.2. Failed client authentication returns
+  `invalid_client` (401) instead of `unauthorized_client`; an unknown or used code and a `redirect_uri` or `state`
+  mismatch return `invalid_grant` (400) instead of `unauthorized_client` (401); an unknown `grant_type` returns
+  `unsupported_grant_type` (400) instead of raising `UnSupported` in `oic.oauth2.provider.Provider.token_endpoint`.
+  The extension provider's introspection and revocation endpoints return `invalid_client` instead of `unauthorized_client`.
+  The OpenID provider token endpoint likewise returns `invalid_grant` for a revoked, unknown or already used code and
+  for an expired or wrong-type refresh token (it returned `invalid_request` or `access_denied`). A missing or non-Bearer
+  `Authorization` header at the userinfo and client read endpoints returns a 401 challenge instead of 400
+  `invalid_request`; a missing `client_id` at the client read endpoint returns 400 `invalid_request`.
+  A failed PKCE check at the extension provider returns 400 `invalid_grant` instead of 401 `invalid_request`.
 
 ### Fixed
 
@@ -31,6 +41,11 @@ The format is based on the [KeepAChangeLog] project.
 - [#907]: LogoutToken accepts extra members in the `events` claim
 - [#910]: Reject relative (non-absolute), malformed and unsafe-scheme redirect_uris and post_logout_redirect_uris during client registration
 - [#912]: Error description hardening
+- [#914]: The extension provider answered an unknown or used authorization code, and failed client authentication at
+  the introspection and revocation endpoints, with HTTP 200 (the `status` argument of `Response` was ignored); a wrong
+  client secret there raised an unhandled `AuthnFailure`. They now return 400 `invalid_grant` and 401 `invalid_client`.
+  The 401 `invalid_client` responses carry a `WWW-Authenticate: Basic` header (RFC 6749, section 5.2), and the 401
+  responses of the registration and userinfo endpoints a `WWW-Authenticate: Bearer` header (RFC 6750, section 3).
 
 [#896]: https://github.com/CZ-NIC/pyoidc/pull/896
 [#897]: https://github.com/CZ-NIC/pyoidc/pull/897
@@ -39,6 +54,7 @@ The format is based on the [KeepAChangeLog] project.
 [#910]: https://github.com/CZ-NIC/pyoidc/pull/910
 [#912]: https://github.com/CZ-NIC/pyoidc/pull/912
 [#913]: https://github.com/CZ-NIC/pyoidc/pull/913
+[#914]: https://github.com/CZ-NIC/pyoidc/pull/914
 
 ## 1.7.0 [2024-04-25]
 ### Changed
