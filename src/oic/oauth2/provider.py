@@ -210,6 +210,14 @@ class Provider:
                 stacklevel=2,
             )
             self.settings.client_cert = client_cert
+        if capabilities is not None:
+            warnings.warn(
+                "`capabilities` is deprecated, please use `settings` instead if you need to set a non-default value.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if isinstance(self.settings, OauthProviderSettings):
+                self.settings.capabilities = capabilities
 
         self.name = name
         self.sdb = sdb
@@ -267,9 +275,16 @@ class Provider:
 
         self.jwks_uri = jwks_uri
 
-        if capabilities:
-            self.verify_capabilities(capabilities)
-            self.capabilities = message_factory.get_response_type("configuration_endpoint")(**capabilities)
+        effective_capabilities = (
+            capabilities
+            if capabilities is not None
+            else self.settings.capabilities
+            if isinstance(self.settings, OauthProviderSettings)
+            else None
+        )
+        if effective_capabilities:
+            self.verify_capabilities(effective_capabilities)
+            self.capabilities = message_factory.get_response_type("configuration_endpoint")(**effective_capabilities)
         else:
             self.capabilities = self.provider_features()
         self.capabilities["issuer"] = self.name

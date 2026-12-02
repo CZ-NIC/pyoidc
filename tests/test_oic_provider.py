@@ -3,6 +3,7 @@ import datetime
 import json
 import logging
 import os
+import warnings
 from http.cookies import SimpleCookie
 from time import time
 from typing import Any
@@ -2551,3 +2552,65 @@ class TestProvider:
         assert self.provider.get_by_sub_and_(sub, "client_id", "unknown") is None
         assert self.provider.get_by_sub_and_("who", "client_id", CLIENT_ID) is None
         assert self.provider.get_by_sub_and_(sub, "foo", "bar") is None
+
+    def test_init_capabilities_via_settings(self, session_db_factory):
+        caps = {
+            "response_types_supported": ["code"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        }
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            provider = Provider(
+                SERVER_INFO["issuer"],
+                session_db_factory(SERVER_INFO["issuer"]),
+                CDB,
+                AUTHN_BROKER,
+                USERINFO,
+                AUTHZ,
+                verify_client,
+                SYMKEY,
+                settings=OicProviderSettings(capabilities=caps),
+            )
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        assert provider.capabilities["response_types_supported"] == ["code"]
+        assert provider.jwx_def["signing_alg"]["id_token"] == "RS256"
+
+    def test_init_capabilities_kwarg_deprecated(self, session_db_factory):
+        caps = {
+            "response_types_supported": ["code"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        }
+        with pytest.warns(DeprecationWarning, match="capabilities"):
+            provider = Provider(
+                SERVER_INFO["issuer"],
+                session_db_factory(SERVER_INFO["issuer"]),
+                CDB,
+                AUTHN_BROKER,
+                USERINFO,
+                AUTHZ,
+                verify_client,
+                SYMKEY,
+                capabilities=caps,
+            )
+        assert provider.capabilities["response_types_supported"] == ["code"]
+        assert isinstance(provider.settings, OicProviderSettings)
+        assert provider.settings.capabilities == caps
+
+    def test_init_jwks_uri_forwarded(self, session_db_factory):
+        jwks_uri = "https://example.com/custom-jwks.json"
+        provider = Provider(
+            SERVER_INFO["issuer"],
+            session_db_factory(SERVER_INFO["issuer"]),
+            CDB,
+            AUTHN_BROKER,
+            USERINFO,
+            AUTHZ,
+            verify_client,
+            SYMKEY,
+            keyjar=KEYJAR,
+            jwks_uri=jwks_uri,
+            baseurl=SERVER_INFO["issuer"],
+        )
+        assert provider.jwks_uri == jwks_uri
+        info = provider.create_providerinfo().to_dict()
+        assert info["jwks_uri"] == jwks_uri

@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+import warnings
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -25,6 +26,7 @@ from oic.utils.authz import Implicit
 from oic.utils.http_util import Response
 from oic.utils.sdb import AuthnEvent
 from oic.utils.session_backend import DictSessionBackend
+from oic.utils.settings import OauthProviderSettings
 
 CLIENT_CONFIG = {"client_id": "client1", "config": {"issuer": "https://example.com/as"}}
 
@@ -142,20 +144,42 @@ class TestProvider:
         assert provider.urlmap["client1"] == ["https://example.com/authz"]
 
     def test_init_capabilities(self, session_db_factory):
-        provider = Provider(
-            "pyoicserv",
-            session_db_factory(ISSUER),
-            CDB,
-            AUTHN_BROKER,
-            AUTHZ,
-            verify_client,
-            capabilities={
-                "grant_types_supported": ["authorization_code"],
-                "version": "1.0",
-                "response_types_supported": ["code", "token"],
-            },
-        )
+        with pytest.warns(DeprecationWarning, match="capabilities"):
+            provider = Provider(
+                "pyoicserv",
+                session_db_factory(ISSUER),
+                CDB,
+                AUTHN_BROKER,
+                AUTHZ,
+                verify_client,
+                capabilities={
+                    "grant_types_supported": ["authorization_code"],
+                    "version": "1.0",
+                    "response_types_supported": ["code", "token"],
+                },
+            )
         assert provider
+        assert provider.capabilities["version"] == "1.0"
+        assert provider.capabilities["grant_types_supported"] == ["authorization_code"]
+
+    def test_init_capabilities_via_settings(self, session_db_factory):
+        caps = {
+            "grant_types_supported": ["authorization_code"],
+            "version": "1.0",
+            "response_types_supported": ["code", "token"],
+        }
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            provider = Provider(
+                "pyoicserv",
+                session_db_factory(ISSUER),
+                CDB,
+                AUTHN_BROKER,
+                AUTHZ,
+                verify_client,
+                settings=OauthProviderSettings(capabilities=caps),
+            )
+        assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
         assert provider.capabilities["version"] == "1.0"
         assert provider.capabilities["grant_types_supported"] == ["authorization_code"]
 

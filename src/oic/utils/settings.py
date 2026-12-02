@@ -99,8 +99,16 @@ class OicServerSettings(OauthServerSettings):
 class OauthProviderSettings(OauthServerSettings):
     """Specific settings for OAuth 2.0 provider."""
 
+    capabilities: dict[str, Any] | None = None
+    """
+    Custom server capabilities dictionary overriding ``provider_features()`` defaults.
 
-class OicProviderSettings(OicServerSettings):
+    Passed to the provider configuration message class during provider initialization
+    after validating against ``verify_capabilities()``.
+    """
+
+
+class OicProviderSettings(OicServerSettings, OauthProviderSettings):
     """Specific settings for OpenID Connect provider."""
 
     native_redirect_schemes: Annotated[list[str], NoDecode] = []
