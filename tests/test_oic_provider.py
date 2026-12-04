@@ -1686,7 +1686,7 @@ class TestProvider:
         class CustomSettings(PyoidcSettings):
             native_redirect_schemes: list[str] = ["myapp"]
 
-        self.provider.settings = CustomSettings()
+        self.provider.settings = CustomSettings()  # type: ignore[assignment]
 
         assert self.provider.verify_redirect_uris(self._native_request("myapp:/cb")) == [("myapp:/cb", None)]
 

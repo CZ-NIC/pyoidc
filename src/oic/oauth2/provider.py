@@ -49,7 +49,7 @@ from oic.utils.keyio import KeyJar
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed
 from oic.utils.session_backend import AuthnEvent
-from oic.utils.settings import OauthProviderSettings, PyoidcSettings
+from oic.utils.settings import OauthProviderSettings
 
 __author__ = "rohe0002"
 
@@ -193,7 +193,7 @@ class Provider:
         message_factory=OauthMessageFactory,
         capabilities=None,
         jwks_uri="",
-        settings: PyoidcSettings | None = None,
+        settings: OauthProviderSettings | None = None,
     ):
         self.settings = settings or OauthProviderSettings()
         if verify_ssl is not None:
@@ -216,8 +216,7 @@ class Provider:
                 DeprecationWarning,
                 stacklevel=2,
             )
-            if isinstance(self.settings, OauthProviderSettings):
-                self.settings.capabilities = capabilities
+            self.settings.capabilities = capabilities
 
         self.name = name
         self.sdb = sdb
@@ -275,16 +274,11 @@ class Provider:
 
         self.jwks_uri = jwks_uri
 
-        effective_capabilities = (
-            capabilities
-            if capabilities is not None
-            else self.settings.capabilities
-            if isinstance(self.settings, OauthProviderSettings)
-            else None
-        )
-        if effective_capabilities:
-            self.verify_capabilities(effective_capabilities)
-            self.capabilities = message_factory.get_response_type("configuration_endpoint")(**effective_capabilities)
+        if self.settings.capabilities is not None:
+            self.verify_capabilities(self.settings.capabilities)
+            self.capabilities = message_factory.get_response_type("configuration_endpoint")(
+                **self.settings.capabilities
+            )
         else:
             self.capabilities = self.provider_features()
         self.capabilities["issuer"] = self.name
