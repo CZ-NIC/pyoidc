@@ -7,6 +7,19 @@ The format is based on the [KeepAChangeLog] project.
 
 ## Unreleased
 
+### Added
+- [#915]: Add `OauthProviderSettings.capabilities` (and inherit it in `OicProviderSettings`) to configure
+  provider capabilities via the settings object
+
+### Deprecated
+- [#915]: Deprecate the `capabilities` keyword argument to `oic.oauth2.provider.Provider` and
+  `oic.oic.provider.Provider` in favor of `OauthProviderSettings.capabilities` / `OicProviderSettings.capabilities`
+
+### Fixed
+- [#915]: Honor `capabilities` and `jwks_uri` in `oic.oic.provider.Provider.__init__`
+
+[#915]: https://github.com/CZ-NIC/pyoidc/issues/915
+
 ## 1.8.0 2026-12-01
 
 ### Added

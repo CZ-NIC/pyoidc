@@ -56,7 +56,7 @@ from oic.utils.keyio import KEYS, KeyBundle, KeyJar, dump_jwks, key_export
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed, ExpiredToken, WrongClient, WrongTokenType, session_get
 from oic.utils.session_backend import AuthnEvent
-from oic.utils.settings import OicProviderSettings, PyoidcSettings
+from oic.utils.settings import OicProviderSettings
 from oic.utils.template_render import render_template
 from oic.utils.time_util import utc_time_sans_frac
 
@@ -350,7 +350,7 @@ class Provider(AProvider):
         post_logout_page=None,
         self_signing_alg="RS256",
         logout_path="",
-        settings: PyoidcSettings | None = None,
+        settings: OicProviderSettings | None = None,
     ):
         self.settings = settings or OicProviderSettings()
         if verify_ssl is not None:
@@ -367,6 +367,13 @@ class Provider(AProvider):
                 stacklevel=2,
             )
             self.settings.client_cert = client_cert
+        if capabilities is not None:
+            warnings.warn(
+                "`capabilities` is deprecated, please use `settings` instead if you need to set a non-default value.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self.settings.capabilities = capabilities
 
         # This has to be defined before calling super()
         self.extra_claims = extra_claims
@@ -383,6 +390,7 @@ class Provider(AProvider):
             symkey,
             urlmap,
             message_factory=message_factory,
+            jwks_uri=jwks_uri,
             settings=self.settings,
         )
         # Should be a OIC Server not an OAuth2 server
