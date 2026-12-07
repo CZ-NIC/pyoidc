@@ -4,8 +4,6 @@ import logging
 import time
 from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit, urlunsplit
 
-from jwkest import as_unicode
-
 from oic.exception import ImproperlyConfigured, PyoidcError
 from oic.oauth2 import compact
 from oic.utils import aes
@@ -370,7 +368,7 @@ class BasicAuthn(UserAuthnMethod):
         if authorization.startswith("Basic"):
             authorization = authorization[6:]
 
-        _decoded = as_unicode(base64.b64decode(authorization))
+        _decoded = base64.b64decode(authorization).decode()
         (user, pwd) = _decoded.split(":")
         user = unquote_plus(user)
         pwd = unquote_plus(pwd)

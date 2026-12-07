@@ -1,10 +1,10 @@
+import base64
 import hashlib
 import json
 from urllib.parse import parse_qs
 
 import pytest
 import responses
-from jwkest import b64e
 
 from oic import rndstr, unreserved
 from oic.exception import PyoidcError
@@ -81,6 +81,19 @@ def test_pkce_verify_256(session_db_factory):
     assert json.loads(resp.message)["error"] == "invalid_grant"
 
 
+RFC7636_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+RFC7636_S256_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+
+def test_pkce_rfc7636_known_answer(monkeypatch):
+    monkeypatch.setattr("oic.oauth2.unreserved", lambda size: RFC7636_VERIFIER)
+    args, cv = Client(config={"code_challenge": {"method": "S256"}}).add_code_challenge()
+
+    assert cv == RFC7636_VERIFIER
+    assert args["code_challenge"] == RFC7636_S256_CHALLENGE
+    assert Provider.verify_code_challenge(RFC7636_VERIFIER, RFC7636_S256_CHALLENGE, "S256") is True
+
+
 def test_pkce_verify_512(session_db_factory):
     _cli = Client(config={"code_challenge": {"method": "S512", "length": 96}})
     args, cv = _cli.add_code_challenge()
@@ -104,7 +117,7 @@ def test_pkce_verify_512(session_db_factory):
 
 
 _CV = unreserved(64)
-_CC = b64e(hashlib.sha256(_CV.encode("ascii")).digest()).decode("ascii")
+_CC = base64.urlsafe_b64encode(hashlib.sha256(_CV.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 @pytest.mark.parametrize(

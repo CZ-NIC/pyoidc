@@ -1,12 +1,15 @@
+import base64
 import hashlib
+import io
 import json
 import time
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from jwkest import b64e
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from oic import rndstr, unreserved
+from oic import jose, rndstr, unreserved
 from oic.extension.client import Client
 from oic.extension.message import (
     RegistrationRequest,
@@ -14,7 +17,9 @@ from oic.extension.message import (
     TokenIntrospectionResponse,
     TokenRevocationRequest,
 )
+from oic.extension.proof_of_possesion import NonPoPTokenError, PoPProvider
 from oic.extension.provider import Provider
+from oic.extension.signed_http_req import SignedHttpRequest
 from oic.extension.token import JWTToken
 from oic.oauth2.message import (
     AccessTokenRequest,
@@ -533,11 +538,11 @@ REDIRECT_URI = "http://example.com/authz"
 
 
 def _s256(verifier):
-    return b64e(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 def _s512(verifier):
-    return b64e(hashlib.sha512(verifier.encode("ascii")).digest()).decode("ascii")
+    return base64.urlsafe_b64encode(hashlib.sha512(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 def _assert_error(resp, status_code, error):
@@ -800,3 +805,136 @@ class TestClientBinding(_SessionHelper):
 def test_load_keys_without_client_secret(provider):
     provider.load_keys(RegistrationRequest(), "public_client", None)
     assert provider.keyjar.keys("public_client") == []
+
+
+POP_JWK = {
+    "kty": "EC",
+    "crv": "P-256",
+    "x": "18wHLeIgW9wVN6VD1Txgpqy2LszYkMf6J8njVAibvhM",
+    "y": "-V4dS4UaLMgP_4fY4j8ir7cl1TXlFdAgcx55o7TkcSA",
+}
+
+
+def _pop_provider() -> PoPProvider:
+    kj = KeyStore()
+    kj.add_jwks("", JWKS)
+    return PoPProvider("pop", {}, {}, None, None, None, None, None, keyjar=kj)
+
+
+def _access_token(provider: PoPProvider, claims: dict) -> str:
+    return jose.create_jwt(claims, jose.select_key(provider.keyjar.keys(""), "RS256", "sign"), "RS256")
+
+
+def test_pop_provider_client_public_key():
+    provider = _pop_provider()
+    token = _access_token(provider, {"iss": ISSUER, "cnf": {"jwk": POP_JWK}})
+
+    key = provider._get_client_public_key(token)
+
+    assert isinstance(key, jose.Key)
+    assert key.to_dict() == POP_JWK
+
+
+def test_pop_provider_client_public_key_missing_jwk():
+    provider = _pop_provider()
+    token = _access_token(provider, {"iss": ISSUER, "cnf": {"kid": "abc"}})
+
+    with pytest.raises(NonPoPTokenError):
+        provider._get_client_public_key(token)
+
+
+def test_pop_provider_client_public_key_invalid_jwk():
+    provider = _pop_provider()
+    token = _access_token(provider, {"iss": ISSUER, "cnf": {"jwk": {"crv": "P-256"}}})
+
+    with pytest.raises(NonPoPTokenError):
+        provider._get_client_public_key(token)
+
+
+def test_pop_provider_client_public_key_not_signed():
+    with pytest.raises(NonPoPTokenError):
+        _pop_provider()._get_client_public_key("not a token")
+
+
+def _pop_client_key() -> jose.Key:
+    native = ec.generate_private_key(ec.SECP256R1())
+    return jose.key_from_pem(
+        native.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
+
+
+def _pop_userinfo_request(provider: PoPProvider, client_key: jose.Key, sign_key: jose.Key) -> dict:
+    token = _access_token(provider, {"iss": ISSUER, "cnf": {"jwk": client_key.to_dict()}})
+    provider.access_tokens[token] = "access-token"
+    request = {"method": "POST", "host": "example.com", "path": "/userinfo", "query": {}, "body": "a=b"}
+    signature = SignedHttpRequest(sign_key).sign(
+        "ES256", method="POST", host="example.com", path="/userinfo", body="a=b"
+    )
+    request["headers"] = {"Authorization": "pop " + token, "Http-Signature": signature}
+    return request
+
+
+def test_pop_provider_userinfo(monkeypatch):
+    provider = _pop_provider()
+    client_key = _pop_client_key()
+    monkeypatch.setattr(provider, "_do_user_info", lambda token, **kwargs: token)
+
+    assert provider.userinfo_endpoint(_pop_userinfo_request(provider, client_key, client_key)) == "access-token"
+
+
+def test_pop_provider_userinfo_wrong_key():
+    provider = _pop_provider()
+
+    resp = provider.userinfo_endpoint(_pop_userinfo_request(provider, _pop_client_key(), _pop_client_key()))
+
+    assert json.loads(resp.message)["error"] == "access_denied"
+
+
+def test_pop_provider_userinfo_without_body(monkeypatch):
+    provider = _pop_provider()
+    client_key = _pop_client_key()
+    token = _access_token(provider, {"iss": ISSUER, "cnf": {"jwk": client_key.to_dict()}})
+    provider.access_tokens[token] = "access-token"
+    signature = SignedHttpRequest(client_key).sign("ES256", method="GET", host="example.com", path="/userinfo")
+    environ = {
+        "REQUEST_METHOD": "GET",
+        "HTTP_HOST": "example.com",
+        "PATH_INFO": "/userinfo",
+        "QUERY_STRING": "",
+        "HTTP_AUTHORIZATION": "pop " + token,
+        "HTTP_HTTP_SIGNATURE": signature,
+    }
+    monkeypatch.setattr(provider, "_do_user_info", lambda token, **kwargs: token)
+
+    assert provider.userinfo_endpoint(provider.parse_request(environ)) == "access-token"
+
+
+@pytest.mark.parametrize(
+    "query,body,headers",
+    [
+        ("access_token=tok", "", {"HTTP_HTTP_SIGNATURE": "sig"}),
+        ("", "access_token=tok&http_signature=sig", {}),
+        ("", "", {"HTTP_AUTHORIZATION": "pop tok", "HTTP_HTTP_SIGNATURE": "sig"}),
+    ],
+)
+def test_pop_provider_parse_request(query, body, headers):
+    environ = {
+        "REQUEST_METHOD": "POST" if body else "GET",
+        "HTTP_HOST": "example.com",
+        "PATH_INFO": "/userinfo",
+        "QUERY_STRING": query,
+        "CONTENT_TYPE": "application/x-www-form-urlencoded",
+        "CONTENT_LENGTH": str(len(body)) if body else "",
+        "wsgi.input": io.BytesIO(body.encode()),
+        **headers,
+    }
+    provider = _pop_provider()
+
+    request = provider.parse_request(environ)
+
+    assert request["headers"]["Content-Length"] == environ["CONTENT_LENGTH"]
+    assert request.get("body", "") == body
+    assert provider._parse_access_token(request) == "tok"
+    assert provider._parse_signature(request) == "sig"

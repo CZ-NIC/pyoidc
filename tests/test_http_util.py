@@ -1,4 +1,5 @@
 import datetime
+import io
 from http.cookies import SimpleCookie
 
 import pytest
@@ -10,6 +11,7 @@ from oic.utils.http_util import (
     Response,
     cookie_parts,
     cookie_signature,
+    extract_from_request,
     getpath,
     geturl,
     parse_cookie,
@@ -235,3 +237,46 @@ def test_getpath():
     environ = {"SCRIPT_NAME": "/foo", "PATH_INFO": "/bar"}
 
     assert getpath(environ) == "/foo/bar"
+
+
+def _environ(**extra):
+    return {
+        "wsgi.url_scheme": "https",
+        "HTTP_HOST": "example.com",
+        "PATH_INFO": "/authz",
+        "QUERY_STRING": "",
+        **extra,
+    }
+
+
+def test_extract_from_request_query():
+    kwargs = extract_from_request(
+        _environ(QUERY_STRING="a=b", HTTP_AUTHORIZATION="Basic xyz", HTTP_COOKIE="c=d"), {"extra": 1}
+    )
+
+    assert kwargs == {
+        "extra": 1,
+        "request": "a=b",
+        "authn": "Basic xyz",
+        "cookie": "c=d",
+        "requrl": "https://example.com/authz?a=b",
+        "url": "https://example.com/authz",
+        "baseurl": "https://example.com",
+        "path": "/authz",
+    }
+
+
+def test_extract_from_request_post_body():
+    body = b"a=b"
+    kwargs = extract_from_request(_environ(CONTENT_LENGTH=str(len(body)), **{"wsgi.input": io.BytesIO(body)}))
+
+    assert kwargs["request"] == "a=b"
+    assert "authn" not in kwargs
+    assert "cookie" not in kwargs
+
+
+def test_extract_from_request_no_body():
+    environ = _environ()
+    del environ["QUERY_STRING"]
+
+    assert extract_from_request(environ)["request"] is None

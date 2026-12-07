@@ -4,7 +4,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from oic.jose import Key, KeyNotFound, key_from_jwk, key_from_pem
+from oic.jose import BadSignature, Key, KeyNotFound, UnsupportedAlgorithm, encrypt, key_from_jwk, key_from_pem
 from oic.utils.jwt import JWT
 from oic.utils.keystore import KeyStore
 
@@ -89,6 +89,54 @@ def test_jwt_encrypted_round_trip():
     assert srv.unpack(_jwt)["sub"] == "sub"
 
 
+def test_jwt_rsa1_5_rejected_by_default():
+    with pytest.raises(UnsupportedAlgorithm):
+        JWT(_keyjar(), iss=issuer, encrypt=True, enc_alg="RSA1_5").pack(sub="sub")
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_jwt_rsa1_5_decrypt_rejected_by_default():
+    _jwt = JWT(_keyjar(), iss=issuer, encrypt=True, enc_alg="RSA1_5", allow_rsa1_5=True).pack(sub="sub")
+
+    with pytest.raises(UnsupportedAlgorithm):
+        JWT(_keyjar(), iss=issuer).unpack(_jwt)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_jwt_rsa1_5_round_trip_with_opt_in():
+    srv = JWT(_keyjar(), iss=issuer, encrypt=True, enc_alg="RSA1_5", allow_rsa1_5=True)
+    _jwt = srv.pack(sub="sub")
+
+    assert len(_jwt.split(".")) == 5
+    assert srv.unpack(_jwt)["sub"] == "sub"
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_jwt_none_rejected_by_default():
+    _jwt = JWT(_keyjar(), iss=issuer, sign_alg="none").pack(sub="sub")
+
+    with pytest.raises(UnsupportedAlgorithm):
+        JWT(_keyjar(), iss=issuer).unpack(_jwt)
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_jwt_none_accepted_with_opt_in():
+    _jwt = JWT(_keyjar(), iss=issuer, sign_alg="none").pack(sub="sub")
+
+    assert JWT(_keyjar(), iss=issuer, allow_none=True).unpack(_jwt)["sub"] == "sub"
+
+
+def test_jwt_allow_none_still_verifies_signed():
+    srv = JWT(_keyjar(), iss=issuer, allow_none=True)
+    _jwt = srv.pack(sub="sub")
+    header, payload, signature = _jwt.split(".")
+    tampered = ".".join([header, payload, ("B" if signature[0] == "A" else "A") + signature[1:]])
+
+    assert srv.unpack(_jwt)["sub"] == "sub"
+    with pytest.raises(BadSignature):
+        srv.unpack(tampered)
+
+
 def test_jwt_unpack_other_issuer():
     sender = JWT(_keyjar(), iss="https://other.example.org")
     _jwt = sender.pack(sub="sub")
@@ -96,6 +144,24 @@ def test_jwt_unpack_other_issuer():
     receiver_keyjar.add_jwks("https://other.example.org", sender.keyjar.export_jwks(""))
 
     assert JWT(receiver_keyjar, iss=issuer).unpack(_jwt)["sub"] == "sub"
+
+
+def test_jwt_encrypt_without_encryption_key():
+    keyjar = KeyStore()
+    keyjar.add_keys("", [_with(_rsa_key(), use="sig", kid="rsa-sig")])
+
+    with pytest.raises(KeyNotFound):
+        JWT(keyjar, iss=issuer, encrypt=True).pack(sub="sub")
+
+
+def test_jwt_unpack_nested_jwe():
+    keyjar = _keyjar()
+    enc_key = keyjar.keys("", kid="rsa-enc")[0]
+    inner = encrypt(b"not a jwt", enc_key, "RSA-OAEP", "A128CBC-HS256")
+    token = encrypt(inner.encode(), enc_key, "RSA-OAEP", "A128CBC-HS256")
+
+    with pytest.raises(KeyError, match="Not a signed JWT"):
+        JWT(keyjar, iss=issuer).unpack(token)
 
 
 def test_jwt_unpack_not_a_jwt():

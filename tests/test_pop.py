@@ -1,5 +1,9 @@
+import base64
 import json
 
+import pytest
+
+from oic import jose
 from oic.extension.pop import PoPAS, PoPCallBack, PoPClient, PoPRS
 from oic.oauth2 import AccessTokenRequest, AccessTokenResponse
 from oic.utils.keystore import KeyStore
@@ -57,6 +61,7 @@ def test_flow():
     atreq = cli.update(atreq, "state")
 
     assert "key" in atreq
+    assert not {"d", "p", "q", "dp", "dq", "qi"} & set(json.loads(atreq["key"]))
 
     pas = PoPAS("https://example.com/as")
     pas.keyjar = init_keyjar()
@@ -101,3 +106,33 @@ def test_flow():
 
     # YEY :-)
     assert res
+
+
+def test_token_introspection_oct_key():
+    oct_key = jose.key_from_secret(b"0123456789abcdef" * 2)
+    pas = PoPAS("https://example.com/as")
+    pas.keyjar = init_keyjar()
+    access_token = pas.create_access_token(pas.store_key(oct_key.to_dict(private=True)))
+
+    rs = PoPRS()
+    rs.store_key(access_token, pas.token_introspection(access_token))
+
+    assert rs.token2key[access_token].thumbprint() == oct_key.thumbprint()
+
+
+def test_client_rejects_weak_key_size():
+    with pytest.raises(ValueError):
+        PoPClient(key_size=1024)
+
+
+def test_update_rejects_weak_key_size():
+    with pytest.raises(ValueError):
+        PoPClient().update(AccessTokenRequest(), "state", key_size=1024)
+
+
+def test_update_uses_client_key_size():
+    cli = PoPClient(key_size=3072)
+    cli.update(AccessTokenRequest(), "state")
+
+    n = cli.state2key["state"].to_dict()["n"]
+    assert len(base64.urlsafe_b64decode(n + "=" * (-len(n) % 4))) == 3072 // 8
