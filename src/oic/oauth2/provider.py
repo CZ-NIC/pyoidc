@@ -49,7 +49,7 @@ from oic.utils.keyio import KeyJar
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed
 from oic.utils.session_backend import AuthnEvent
-from oic.utils.settings import OauthProviderSettings, PyoidcSettings
+from oic.utils.settings import OauthProviderSettings
 
 __author__ = "rohe0002"
 
@@ -193,7 +193,7 @@ class Provider:
         message_factory=OauthMessageFactory,
         capabilities=None,
         jwks_uri="",
-        settings: PyoidcSettings | None = None,
+        settings: OauthProviderSettings | None = None,
     ):
         self.settings = settings or OauthProviderSettings()
         if verify_ssl is not None:
@@ -210,6 +210,13 @@ class Provider:
                 stacklevel=2,
             )
             self.settings.client_cert = client_cert
+        if capabilities is not None:
+            warnings.warn(
+                "`capabilities` is deprecated, please use `settings` instead if you need to set a non-default value.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self.settings.capabilities = capabilities
 
         self.name = name
         self.sdb = sdb
@@ -267,9 +274,11 @@ class Provider:
 
         self.jwks_uri = jwks_uri
 
-        if capabilities:
-            self.verify_capabilities(capabilities)
-            self.capabilities = message_factory.get_response_type("configuration_endpoint")(**capabilities)
+        if self.settings.capabilities is not None:
+            self.verify_capabilities(self.settings.capabilities)
+            self.capabilities = message_factory.get_response_type("configuration_endpoint")(
+                **self.settings.capabilities
+            )
         else:
             self.capabilities = self.provider_features()
         self.capabilities["issuer"] = self.name
