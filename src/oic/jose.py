@@ -1,5 +1,6 @@
 """The only module that talks to the JOSE backend (joserfc)."""
 
+import base64
 import hashlib
 import json
 import math
@@ -16,6 +17,7 @@ from joserfc import errors as backend_errors
 from joserfc import jwe, jws
 from joserfc.jwa import JWEAlgModel
 from joserfc.jwk import ECKey, OctKey, OKPKey, RSAKey
+from joserfc.jwt import JWTClaimsRegistry
 from joserfc.util import json_b64decode
 
 from oic.exception import PyoidcError
@@ -26,11 +28,14 @@ __all__ = [
     "ALLOWED_SIGNING_ALGS",
     "BadSignature",
     "DecryptionError",
+    "ExpiredToken",
+    "InvalidClaim",
     "JoseError",
     "Key",
     "KeyFormatError",
     "KeyNotFound",
     "UnsupportedAlgorithm",
+    "create_jwt",
     "decrypt",
     "encrypt",
     "key_from_jwk",
@@ -39,8 +44,12 @@ __all__ = [
     "key_from_secret",
     "keys_from_jwks",
     "keys_to_jwks",
+    "left_hash",
+    "peek",
+    "select_key",
     "sign",
     "verify",
+    "verify_jwt",
 ]
 
 # Signing algorithm -> (key type, allowed curves; empty means any)
@@ -92,6 +101,8 @@ _KEY_WRAP_LENGTHS = {"A128KW": 16, "A192KW": 24, "A256KW": 32}
 _ZIP = "DEF"
 # Also the single message for every RSA1_5 decryption failure, so errors are no padding oracle
 _DECRYPTION_FAILED = "Decryption failed"
+# Hash size of an algorithm -> hash function for `left_hash`
+_LEFT_HASHES = {"256": hashlib.sha256, "384": hashlib.sha384, "512": hashlib.sha512}
 
 _BackendKey = OctKey | RSAKey | ECKey | OKPKey
 _KEY_CLASSES: dict[str, type[_BackendKey]] = {"oct": OctKey, "RSA": RSAKey, "EC": ECKey, "OKP": OKPKey}
@@ -139,6 +150,14 @@ class KeyFormatError(JoseError):
 
 class DecryptionError(JoseError):
     """Decryption failed."""
+
+
+class InvalidClaim(JoseError):
+    """JWT claims are malformed or not valid now."""
+
+
+class ExpiredToken(InvalidClaim):
+    """JWT has expired."""
 
 
 class _Registry(jws.JWSRegistry):
@@ -612,6 +631,55 @@ def _is_suitable_for_encryption(key: Key, alg: str, decrypting: bool, crv: str |
     )
 
 
+def create_jwt(
+    claims: Mapping[str, Any],
+    key: Key | None,
+    alg: str,
+    headers: Mapping[str, Any] | None = None,
+    allow_none: bool = False,
+) -> str:
+    """Create a JWT signed as a compact JWS; arguments other than `claims` are as for `sign`."""
+    try:
+        payload = json.dumps(dict(claims), separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError) as exc:
+        raise InvalidClaim("JWT claims are not JSON serializable") from exc
+    return sign(payload, key, alg, headers, allow_none)
+
+
+def verify_jwt(
+    token: str,
+    keys: Sequence[Key],
+    algs: Sequence[str] | None = None,
+    allow_none: bool = False,
+    leeway: int = 0,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Verify a JWT signed as a compact JWS and return its claims; `exp`, `nbf` and `iat` are checked when present.
+
+    Args:
+        token: Compact JWS.
+        keys: Candidate verification keys.
+        algs: Expected signing algorithms.
+        allow_none: Accept an unsigned token; ignored when `algs` is given.
+        leeway: Allowed clock skew in seconds.
+        now: Current time as a Unix timestamp; defaults to the system clock.
+    """
+    payload = verify(token, keys, algs, allow_none)
+    try:
+        claims = json.loads(payload, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        raise InvalidClaim("JWT claims are not valid JSON") from exc
+    if not isinstance(claims, dict):
+        raise InvalidClaim("JWT claims must be a JSON object")
+    try:
+        JWTClaimsRegistry(now=now, leeway=leeway).validate(claims)
+    except backend_errors.ExpiredTokenError as exc:
+        raise ExpiredToken(str(exc)) from exc
+    except backend_errors.ClaimError as exc:
+        raise InvalidClaim(str(exc)) from exc
+    return claims
+
+
 def _expected(names: Sequence[str] | None, allowed: tuple[str, ...]) -> tuple[str, ...]:
     """Return `names` if it is a non-empty subset of `allowed`, or `allowed` when `names` is None."""
     if names is None:
@@ -619,3 +687,74 @@ def _expected(names: Sequence[str] | None, allowed: tuple[str, ...]) -> tuple[st
     if not names or any(name not in allowed for name in names):
         raise UnsupportedAlgorithm("Expected algorithms {} are not allowed".format(list(names)))
     return tuple(names)
+
+
+def _reject_json_constant(name: str) -> Any:
+    """Reject the non-standard JSON constants `NaN`, `Infinity` and `-Infinity`."""
+    raise ValueError("Invalid JSON constant {}".format(name))
+
+
+def peek(token: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Return the protected header and the claims of a compact JWS or JWE without verifying or decrypting it.
+
+    The claims are None for a JWE.
+
+    Raises:
+        JoseError: The token is neither a compact JWS with a JSON object payload nor a compact JWE.
+    """
+    segments = token.split(".")
+    if len(segments) not in (3, 5):
+        raise JoseError("Not a compact JWS or JWE")
+    header = _json_segment(segments[0])
+    if not isinstance(header.get("alg"), str):
+        raise JoseError("Header has no algorithm")
+    return header, None if len(segments) == 5 else _json_segment(segments[1])
+
+
+def _json_segment(segment: str) -> dict[str, Any]:
+    """Decode a base64url segment holding a JSON object."""
+    try:
+        value = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+    except (ValueError, RecursionError) as exc:
+        raise JoseError("Invalid token segment") from exc
+    if not isinstance(value, dict):
+        raise JoseError("Token segment is not a JSON object")
+    return value
+
+
+def left_hash(value: str | bytes, alg: str) -> str:
+    """Return the base64url encoded left half of the hash of `value` used for `at_hash` and `c_hash`.
+
+    Args:
+        value: Access token or code.
+        alg: Signing algorithm of the ID token; `EdDSA` uses SHA-512.
+    """
+    if alg not in ALLOWED_SIGNING_ALGS:
+        raise UnsupportedAlgorithm("Algorithm {} has no hash".format(alg))
+    digest = _LEFT_HASHES["512" if alg == "EdDSA" else alg[-3:]](
+        value.encode() if isinstance(value, str) else value
+    ).digest()
+    return base64.urlsafe_b64encode(digest[: len(digest) // 2]).rstrip(b"=").decode()
+
+
+def select_key(keys: Sequence[Key], alg: str, operation: str) -> Key | None:
+    """Return the first of `keys` suitable for `operation` with `alg`, or None.
+
+    Args:
+        keys: Candidate keys.
+        alg: Signing algorithm for `sign` and `verify`, key management algorithm for `encrypt` and `decrypt`.
+        operation: One of `sign`, `verify`, `encrypt` or `decrypt`; `sign` and `decrypt` need a private key.
+    """
+    if operation in ("sign", "verify") and alg in _KEY_REQUIREMENTS:
+        return next(
+            (
+                key
+                for key in keys
+                if _is_suitable(key, alg, operation) and (operation == "verify" or key._key.is_private)
+            ),
+            None,
+        )
+    if operation in ("encrypt", "decrypt") and alg in _ENCRYPTION_KEY_REQUIREMENTS:
+        decrypting = operation == "decrypt"
+        return next((key for key in keys if _is_suitable_for_encryption(key, alg, decrypting)), None)
+    return None
