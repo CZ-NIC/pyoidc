@@ -1,5 +1,6 @@
 """The only module that talks to the JOSE backend (joserfc)."""
 
+import hashlib
 import json
 import math
 import warnings
@@ -12,19 +13,26 @@ from cryptography.exceptions import UnsupportedAlgorithm as CryptographyUnsuppor
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa, x448, x25519
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
 from joserfc import errors as backend_errors
-from joserfc import jws
+from joserfc import jwe, jws
+from joserfc.jwa import JWEAlgModel
 from joserfc.jwk import ECKey, OctKey, OKPKey, RSAKey
+from joserfc.util import json_b64decode
 
 from oic.exception import PyoidcError
 
 __all__ = [
+    "ALLOWED_ENCRYPTION_ALGS",
+    "ALLOWED_ENCRYPTION_ENCS",
     "ALLOWED_SIGNING_ALGS",
     "BadSignature",
+    "DecryptionError",
     "JoseError",
     "Key",
     "KeyFormatError",
     "KeyNotFound",
     "UnsupportedAlgorithm",
+    "decrypt",
+    "encrypt",
     "key_from_jwk",
     "key_from_pem",
     "key_from_secret",
@@ -53,6 +61,36 @@ _KEY_REQUIREMENTS: dict[str, tuple[str, tuple[str, ...]]] = {
 ALLOWED_SIGNING_ALGS: tuple[str, ...] = tuple(_KEY_REQUIREMENTS)
 
 _NONE = "none"
+
+_RSA1_5 = "RSA1_5"
+_ECDH_CURVES = ("P-256", "P-384", "P-521", "X25519", "X448")
+# Key management algorithm -> (key types, allowed curves; empty means any, encrypt operation, decrypt operation)
+_ENCRYPTION_KEY_REQUIREMENTS: dict[str, tuple[tuple[str, ...], tuple[str, ...], str, str]] = {
+    _RSA1_5: (("RSA",), (), "encrypt", "decrypt"),
+    "RSA-OAEP": (("RSA",), (), "encrypt", "decrypt"),
+    "RSA-OAEP-256": (("RSA",), (), "encrypt", "decrypt"),
+    "A128KW": (("oct",), (), "wrapKey", "unwrapKey"),
+    "A192KW": (("oct",), (), "wrapKey", "unwrapKey"),
+    "A256KW": (("oct",), (), "wrapKey", "unwrapKey"),
+    "ECDH-ES": (("EC", "OKP"), _ECDH_CURVES, "deriveKey", "deriveKey"),
+    "ECDH-ES+A128KW": (("EC", "OKP"), _ECDH_CURVES, "deriveKey", "deriveKey"),
+    "ECDH-ES+A192KW": (("EC", "OKP"), _ECDH_CURVES, "deriveKey", "deriveKey"),
+    "ECDH-ES+A256KW": (("EC", "OKP"), _ECDH_CURVES, "deriveKey", "deriveKey"),
+}
+ALLOWED_ENCRYPTION_ALGS: tuple[str, ...] = tuple(alg for alg in _ENCRYPTION_KEY_REQUIREMENTS if alg != _RSA1_5)
+ALLOWED_ENCRYPTION_ENCS: tuple[str, ...] = (
+    "A128CBC-HS256",
+    "A192CBC-HS384",
+    "A256CBC-HS512",
+    "A128GCM",
+    "A192GCM",
+    "A256GCM",
+)
+# AES key wrap algorithm -> length of the key derived from a secret (OpenID Connect Core 10.2)
+_KEY_WRAP_LENGTHS = {"A128KW": 16, "A192KW": 24, "A256KW": 32}
+_ZIP = "DEF"
+# Also the single message for every RSA1_5 decryption failure, so errors are no padding oracle
+_DECRYPTION_FAILED = "Decryption failed"
 
 _BackendKey = OctKey | RSAKey | ECKey | OKPKey
 _KEY_CLASSES: dict[str, type[_BackendKey]] = {"oct": OctKey, "RSA": RSAKey, "EC": ECKey, "OKP": OKPKey}
@@ -90,6 +128,10 @@ class KeyFormatError(JoseError):
     """Key data cannot be loaded or exported."""
 
 
+class DecryptionError(JoseError):
+    """Decryption failed."""
+
+
 class _Registry(jws.JWSRegistry):
     """JWS registry with raised size limits and `none`-only security warnings."""
 
@@ -104,6 +146,24 @@ class _Registry(jws.JWSRegistry):
             raise backend_errors.UnsupportedAlgorithmError(f"Algorithm of '{name}' is not allowed")
         alg = self.algorithms[name]
         if name == _NONE:
+            warnings.warn(alg.security_warning or name, backend_errors.SecurityWarning, stacklevel=2)
+        return alg
+
+
+class _JWERegistry(jwe.JWERegistry):
+    """JWE registry with raised size limits and `RSA1_5`-only security warnings."""
+
+    max_protected_header_length = 8 * 1024
+    max_encrypted_key_length = 2 * 1024
+    # joserfc checks the base64url segment; this admits a 1 MiB ciphertext
+    max_ciphertext_length = math.ceil(1024 * 1024 * 4 / 3)
+
+    def get_alg(self, name: str) -> JWEAlgModel:
+        """Like the base method, but emit the security warning only for `RSA1_5`."""
+        if name not in self.algorithms["alg"] or name not in (self.allowed or ()):
+            raise backend_errors.UnsupportedAlgorithmError(f"Algorithm of '{name}' is not allowed")
+        alg = self.algorithms["alg"][name]
+        if name == _RSA1_5:
             warnings.warn(alg.security_warning or name, backend_errors.SecurityWarning, stacklevel=2)
         return alg
 
@@ -355,6 +415,141 @@ def _is_suitable(key: Key, alg: str, operation: str) -> bool:
         and key.use != "enc"
         and key.alg in (None, alg)
         and (key_ops is None or operation in key_ops)
+    )
+
+
+def encrypt(
+    plaintext: bytes,
+    key: Key,
+    alg: str,
+    enc: str,
+    headers: Mapping[str, Any] | None = None,
+    allow_rsa1_5: bool = False,
+) -> str:
+    """Create a compact JWE.
+
+    Args:
+        plaintext: Bytes to encrypt.
+        key: Recipient key; only its public part is used.
+        alg: Key management algorithm from `ALLOWED_ENCRYPTION_ALGS`, or "RSA1_5" together with `allow_rsa1_5`.
+        enc: Content encryption algorithm from `ALLOWED_ENCRYPTION_ENCS`.
+        headers: Extra protected header members such as `zip` or `cty`; `alg`, `enc` and the key's `kid` take
+            precedence.
+        allow_rsa1_5: Permit `RSA1_5`.
+    """
+    if alg not in ALLOWED_ENCRYPTION_ALGS and not (alg == _RSA1_5 and allow_rsa1_5):
+        raise UnsupportedAlgorithm("Algorithm {} is not allowed".format(alg))
+    if enc not in ALLOWED_ENCRYPTION_ENCS:
+        raise UnsupportedAlgorithm("Encryption {} is not allowed".format(enc))
+    if not _is_suitable_for_encryption(key, alg, decrypting=False):
+        raise KeyNotFound("Key is not suitable for encrypting with {}".format(alg))
+
+    protected = {**(headers or {}), "alg": alg, "enc": enc}
+    if key.kid is not None:
+        protected["kid"] = key.kid
+    with _backend():
+        return jwe.encrypt_compact(
+            protected, plaintext, _encryption_key(key, alg), registry=_jwe_registry((alg,), (enc,))
+        )
+
+
+def decrypt(
+    token: str,
+    keys: Sequence[Key],
+    algs: Sequence[str] | None = None,
+    encs: Sequence[str] | None = None,
+    allow_rsa1_5: bool = False,
+) -> bytes:
+    """Decrypt a compact JWE and return its plaintext.
+
+    Args:
+        token: Compact JWE.
+        keys: Candidate decryption keys; the header `kid` picks one, otherwise suitable keys are tried in turn.
+        algs: Expected key management algorithms, a non-empty subset of `ALLOWED_ENCRYPTION_ALGS` (plus `RSA1_5`
+            with `allow_rsa1_5`); defaults to all.
+        encs: Expected content encryption algorithms, a non-empty subset of `ALLOWED_ENCRYPTION_ENCS`; defaults to
+            all.
+        allow_rsa1_5: Accept `RSA1_5`, also as a member of `algs`.
+    """
+    supported_algs = ALLOWED_ENCRYPTION_ALGS + ((_RSA1_5,) if allow_rsa1_5 else ())
+    allowed_algs = _expected(algs, supported_algs)
+    allowed_encs = _expected(encs, ALLOWED_ENCRYPTION_ENCS)
+    registry = _jwe_registry(allowed_algs, allowed_encs)
+
+    with _backend():
+        header = _jwe_header(token, registry)
+    alg, enc = header.get("alg"), header.get("enc")
+    if alg not in allowed_algs or enc not in allowed_encs:
+        raise UnsupportedAlgorithm("Algorithm {} with encryption {} is not allowed".format(alg, enc))
+
+    kid = header.get("kid")
+    epk = header.get("epk")
+    crv = epk.get("crv") if isinstance(epk, dict) else None
+    candidates = [
+        key
+        for key in keys
+        if (kid is None or key.kid == kid) and _is_suitable_for_encryption(key, alg, decrypting=True, crv=crv)
+    ]
+    if not candidates:
+        raise KeyNotFound("No suitable key for alg={} kid={}".format(alg, kid))
+    try:
+        return _decrypt_with(token, candidates, alg, registry)
+    except JoseError:
+        if alg != _RSA1_5:
+            raise
+        raise DecryptionError(_DECRYPTION_FAILED) from None
+
+
+def _decrypt_with(token: str, keys: Sequence[Key], alg: str, registry: _JWERegistry) -> bytes:
+    """Decrypt `token` with the first of `keys` that fits."""
+    with _backend():
+        for key in keys:
+            try:
+                plaintext = jwe.decrypt_compact(token, _encryption_key(key, alg), registry=registry).plaintext
+            except (backend_errors.DecodeError, backend_errors.InvalidKeyLengthError):
+                continue
+            return cast(bytes, plaintext)
+    raise DecryptionError(_DECRYPTION_FAILED)
+
+
+def _encryption_key(key: Key, alg: str) -> _BackendKey:
+    """Return the backend key for `alg`; an AES key wrap key is derived from a secret as `sha256(secret)[:n]`."""
+    length = _KEY_WRAP_LENGTHS.get(alg)
+    if length is None or not key.from_secret or not isinstance(key._key, OctKey):
+        return key._key
+    derived = hashlib.sha256(key._key.raw_value).digest()[:length]
+    return OctKey(derived, derived)
+
+
+def _jwe_registry(algs: Sequence[str], encs: Sequence[str]) -> _JWERegistry:
+    """Return a JWE registry that accepts only `algs`, `encs` and DEFLATE compression."""
+    return _JWERegistry(algorithms=[*algs, *encs, _ZIP], strict_check_header=False)
+
+
+def _jwe_header(token: str, registry: _JWERegistry) -> dict[str, Any]:
+    """Return the protected header of a compact JWE."""
+    segments = token.encode().split(b".")
+    if len(segments) != 5:
+        raise JoseError("Invalid JWE")
+    registry.validate_protected_header_size(segments[0])
+    header = json_b64decode(segments[0])
+    if not isinstance(header, dict):
+        raise JoseError("Invalid JWE header")
+    return header
+
+
+def _is_suitable_for_encryption(key: Key, alg: str, decrypting: bool, crv: str | None = None) -> bool:
+    """Return whether `key` may be used to encrypt or decrypt with `alg`; `crv` is the curve of the sender's key."""
+    ktys, curves, encrypt_op, decrypt_op = _ENCRYPTION_KEY_REQUIREMENTS[alg]
+    key_crv = key._key.get("crv")
+    key_ops = key._key.get("key_ops")
+    return (
+        key.kty in ktys
+        and (not curves or (key_crv in curves and crv in (None, key_crv)))
+        and key.use != "sig"
+        and key.alg in (None, alg)
+        and (key_ops is None or (decrypt_op if decrypting else encrypt_op) in key_ops)
+        and (not decrypting or key._key.is_private)
     )
 
 

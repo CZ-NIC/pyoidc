@@ -11,17 +11,25 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa, x25519
+from cryptography.hazmat.primitives.keywrap import InvalidUnwrap, aes_key_unwrap
+from joserfc.jwa import DeflateZipModel
 
 from oic.jose import (
+    ALLOWED_ENCRYPTION_ALGS,
+    ALLOWED_ENCRYPTION_ENCS,
     ALLOWED_SIGNING_ALGS,
     BadSignature,
+    DecryptionError,
     JoseError,
     Key,
     KeyFormatError,
     KeyNotFound,
     UnsupportedAlgorithm,
     _backend,
+    _jwe_registry,
     _registry,
+    decrypt,
+    encrypt,
     key_from_jwk,
     key_from_pem,
     key_from_secret,
@@ -217,6 +225,13 @@ def test_registry_rejects_unlisted_alg(alg):
     # sign() and verify() check the allow-list first; the registry is the backstop
     with pytest.raises(UnsupportedAlgorithm), _backend():
         _registry(["HS256"]).get_alg(alg)
+
+
+@pytest.mark.parametrize("alg", ["RSA-OAEP-256", "RSA1_5", "A128GCM", "foo"])
+def test_jwe_registry_rejects_unlisted_alg(alg):
+    # encrypt() and decrypt() check the allow-lists first; the registry is the backstop
+    with pytest.raises(UnsupportedAlgorithm), _backend():
+        _jwe_registry(["RSA-OAEP"], ["A128GCM"]).get_alg(alg)
 
 
 def test_sign_without_key():
@@ -622,8 +637,108 @@ def test_only_jose_imports_joserfc():
     assert importers == {"jose.py"}
 
 
+PLAINTEXT = b"Live long and prosper."
+KW_KEYS = {f"A{size}KW": key_from_secret(bytes(range(size // 8))) for size in (128, 192, 256)}
+OTHER_KW_KEYS = {f"A{size}KW": key_from_secret(bytes(range(1, size // 8 + 1))) for size in (128, 192, 256)}
+X25519_KEY = key_from_pem(_pem(x25519.X25519PrivateKey.generate()))
+
+
+def _encryption_key(alg: str) -> Key:
+    if alg.startswith("RSA"):
+        return KEYS["RSA"]
+    if alg.startswith("ECDH-ES"):
+        return KEYS["P-256"]
+    return KW_KEYS[alg]
+
+
+def _flip(segment: str) -> str:
+    return ("B" if segment[0] == "A" else "A") + segment[1:]
+
+
+def _tampered(token: str, index: int) -> str:
+    segments = token.split(".")
+    segments[index] = _flip(segments[index])
+    return ".".join(segments)
+
+
+def _rsa1_5_token() -> str:
+    with pytest.warns(UserWarning, match="RSA1_5"):
+        return encrypt(PLAINTEXT, KEYS["RSA"], "RSA1_5", "A128CBC-HS256", allow_rsa1_5=True)
+
+
+def _fake_jwe(alg: str, enc: str) -> str:
+    return ".".join([_b64(json.dumps({"alg": alg, "enc": enc}).encode()), "", _b64(b"iv"), _b64(b"ct"), _b64(b"tag")])
+
+
+@pytest.mark.parametrize("enc", ["A128CBC-HS256", "A256GCM"])
+@pytest.mark.parametrize("alg", ALLOWED_ENCRYPTION_ALGS)
+def test_jwe_round_trip(alg, enc):
+    key = _with(_encryption_key(alg), kid="k1")
+    token = encrypt(PLAINTEXT, _public(key), alg, enc)
+    assert _header(token)["kid"] == "k1"
+    assert decrypt(token, [key]) == PLAINTEXT
+
+
+@pytest.mark.parametrize("enc", ALLOWED_ENCRYPTION_ENCS)
+def test_jwe_round_trip_enc(enc):
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", enc)
+    assert _header(token) == {"alg": "RSA-OAEP", "enc": enc}
+    assert decrypt(token, [KEYS["RSA"]]) == PLAINTEXT
+
+
+@pytest.mark.parametrize("alg", ["ECDH-ES", "ECDH-ES+A128KW"])
+@pytest.mark.parametrize("key", [KEYS["P-384"], KEYS["P-521"], X25519_KEY])
+def test_jwe_round_trip_curves(alg, key):
+    assert decrypt(encrypt(PLAINTEXT, _public(key), alg, "A128GCM"), [key]) == PLAINTEXT
+
+
+@pytest.mark.parametrize("index", [1, 3, 4], ids=["encrypted_key", "ciphertext", "tag"])
+@pytest.mark.parametrize("alg", ["RSA-OAEP", "A128KW"])
+def test_jwe_tampered(alg, index):
+    key = _encryption_key(alg)
+    token = encrypt(PLAINTEXT, key, alg, "A128CBC-HS256")
+    with pytest.raises(DecryptionError):
+        decrypt(_tampered(token, index), [key])
+
+
+@pytest.mark.parametrize("alg", ["RSA-OAEP", "A128KW", "ECDH-ES", "ECDH-ES+A128KW"])
+def test_jwe_wrong_key(alg):
+    other = {"RSA-OAEP": OTHER_KEYS["RSA"], "A128KW": OTHER_KW_KEYS["A128KW"]}.get(alg, OTHER_KEYS["P-256"])
+    token = encrypt(PLAINTEXT, _encryption_key(alg), alg, "A128CBC-HS256")
+    with pytest.raises(DecryptionError):
+        decrypt(token, [other])
+
+
 def _b64decode(segment: str) -> bytes:
     return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        key_from_secret(b"some_secret"),
+        key_from_secret(b"some_secret", use="enc"),
+        key_from_jwk({"kty": "oct", "k": _b64(b"some_secret")}, from_secret=True),
+    ],
+    ids=["secret", "secret-use", "jwk-from-secret"],
+)
+@pytest.mark.parametrize("alg,length", [("A128KW", 16), ("A192KW", 24), ("A256KW", 32)])
+def test_jwe_key_wrap_derives_key(key, alg, length):
+    token = encrypt(PLAINTEXT, key, alg, "A128CBC-HS256")
+    encrypted_key = _b64decode(token.split(".")[1])
+    assert len(aes_key_unwrap(hashlib.sha256(b"some_secret").digest()[:length], encrypted_key)) == 32
+    with pytest.raises(InvalidUnwrap):
+        aes_key_unwrap(b"some_secret".ljust(length, b"\0"), encrypted_key)
+    assert decrypt(token, [key]) == PLAINTEXT
+
+
+@pytest.mark.parametrize("alg,length", [("A128KW", 16), ("A192KW", 24), ("A256KW", 32)])
+def test_jwe_key_wrap_raw_jwk(alg, length):
+    raw = bytes(range(1, length + 1))
+    key = key_from_jwk({"kty": "oct", "k": _b64(raw)})
+    token = encrypt(PLAINTEXT, key, alg, "A128CBC-HS256")
+    assert len(aes_key_unwrap(raw, _b64decode(token.split(".")[1]))) == 32
+    assert decrypt(token, [key]) == PLAINTEXT
 
 
 def test_key_from_secret_use():
@@ -637,10 +752,29 @@ def test_key_from_secret_invalid_use():
         key_from_secret(b"some_secret", use="foo")
 
 
+def test_jwe_key_wrap_skips_wrong_length_key():
+    key = key_from_jwk({"kty": "oct", "k": _b64(bytes(range(1, 17)))})
+    token = encrypt(PLAINTEXT, key, "A128KW", "A128GCM")
+    assert decrypt(token, [key_from_jwk({"kty": "oct", "k": _b64(bytes(range(1, 33)))}), key]) == PLAINTEXT
+
+
 def test_key_from_secret_origin():
     assert key_from_secret(b"some_secret").from_secret
     assert not key_from_jwk({"kty": "oct", "k": _b64(b"some_secret")}).from_secret
     assert not key_from_jwk(KEYS["RSA"].to_dict(private=True), from_secret=True).from_secret
+
+
+@pytest.mark.parametrize("size", [5, 16, 40])
+@pytest.mark.parametrize("alg", ["A128KW", "A192KW", "A256KW"])
+def test_jwe_key_wrap_round_trip_any_length(alg, size):
+    key = key_from_secret(bytes(range(1, size + 1)))
+    assert decrypt(encrypt(PLAINTEXT, key, alg, "A128GCM"), [key]) == PLAINTEXT
+
+
+def test_jwe_key_wrap_wrong_secret():
+    token = encrypt(PLAINTEXT, key_from_secret(b"some_secret"), "A128KW", "A128GCM")
+    with pytest.raises(DecryptionError):
+        decrypt(token, [key_from_secret(b"other_secret")])
 
 
 def test_hs256_uses_raw_secret():
@@ -649,6 +783,315 @@ def test_hs256_uses_raw_secret():
     expected = hmac.new(b"some_secret", signing_input.encode(), hashlib.sha256).digest()
     assert _b64decode(signature) == expected
     assert verify(token, [key_from_secret(b"some_secret")]) == PAYLOAD
+
+
+def _jwe_with_bad_ciphertext() -> str:
+    segments = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM").split(".")
+    segments[3] = "!!!"
+    return ".".join(segments)
+
+
+@pytest.mark.parametrize(
+    "token", ["abc", "a.b.c.d", "!!!.a.b.c.d", _b64(b"[1]") + ".a.b.c.d", _jwe_with_bad_ciphertext()]
+)
+def test_jwe_malformed(token):
+    with pytest.raises(JoseError) as exc:
+        decrypt(token, [KEYS["RSA"]])
+    assert exc.type is JoseError
+
+
+@pytest.mark.parametrize(
+    "alg,enc",
+    [("dir", "A128GCM"), ("PBES2-HS256+A128KW", "A128GCM"), ("A128GCMKW", "A128GCM"), ("A128KW", "A128CBC")],
+)
+def test_jwe_not_allow_listed(alg, enc):
+    with pytest.raises(UnsupportedAlgorithm):
+        encrypt(PLAINTEXT, KW_KEYS["A128KW"], alg, enc)
+    with pytest.raises(UnsupportedAlgorithm):
+        decrypt(_fake_jwe(alg, enc), [KW_KEYS["A128KW"]])
+
+
+@pytest.mark.parametrize("expected", [{"algs": []}, {"encs": []}, {"algs": ["RSA1_5"]}, {"encs": ["A128CBC"]}])
+def test_jwe_expected_not_allow_listed(expected):
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128CBC-HS256")
+    with pytest.raises(UnsupportedAlgorithm):
+        decrypt(token, [KEYS["RSA"]], allow_rsa1_5=True, **expected)
+
+
+@pytest.mark.parametrize("expected", [{"algs": ["ECDH-ES"]}, {"encs": ["A256GCM"]}])
+def test_jwe_expected_mismatch(expected):
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128CBC-HS256")
+    with pytest.raises(UnsupportedAlgorithm):
+        decrypt(token, [KEYS["RSA"]], **expected)
+
+
+def test_jwe_expected_match():
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128CBC-HS256")
+    assert decrypt(token, [KEYS["RSA"]], algs=["A128KW", "RSA-OAEP"], encs=["A128CBC-HS256"]) == PLAINTEXT
+
+
+def test_rsa1_5_encrypt_without_opt_in():
+    with pytest.raises(UnsupportedAlgorithm):
+        encrypt(PLAINTEXT, KEYS["RSA"], "RSA1_5", "A128CBC-HS256")
+
+
+def test_rsa1_5_decrypt_without_opt_in():
+    with pytest.raises(UnsupportedAlgorithm):
+        decrypt(_rsa1_5_token(), [KEYS["RSA"]])
+
+
+def test_rsa1_5_opted_in():
+    token = _rsa1_5_token()
+    with pytest.warns(UserWarning, match="RSA1_5"):
+        assert decrypt(token, [KEYS["RSA"]], allow_rsa1_5=True) == PLAINTEXT
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_rsa1_5_uniform_error():
+    token = _rsa1_5_token()
+    segments = token.split(".")
+    cases = [
+        (_tampered(token, 1), KEYS["RSA"]),
+        (_tampered(token, 4), KEYS["RSA"]),
+        (token, OTHER_KEYS["RSA"]),
+        (".".join([*segments[:3], "!!!", segments[4]]), KEYS["RSA"]),
+    ]
+    errors = set()
+    for case, key in cases:
+        with pytest.raises(DecryptionError) as exc:
+            decrypt(case, [key], allow_rsa1_5=True)
+        errors.add((exc.type, str(exc.value)))
+    assert len(errors) == 1
+
+
+def test_rsa1_5_expected_alg():
+    with pytest.raises(UnsupportedAlgorithm):
+        decrypt(_rsa1_5_token(), [KEYS["RSA"]], algs=["RSA-OAEP"], allow_rsa1_5=True)
+
+
+def test_rsa1_5_pinned_opted_in():
+    token = _rsa1_5_token()
+    with pytest.warns(UserWarning, match="RSA1_5"):
+        assert decrypt(token, [KEYS["RSA"]], algs=["RSA1_5"], allow_rsa1_5=True) == PLAINTEXT
+
+
+def test_rsa1_5_pinned_without_opt_in():
+    with pytest.raises(UnsupportedAlgorithm):
+        decrypt(_rsa1_5_token(), [KEYS["RSA"]], algs=["RSA1_5"])
+
+
+def test_jwe_no_security_warnings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for alg in ALLOWED_ENCRYPTION_ALGS:
+            key = _encryption_key(alg)
+            assert decrypt(encrypt(PLAINTEXT, key, alg, "A128GCM"), [key]) == PLAINTEXT
+
+
+def test_jwe_kid_selection():
+    token = encrypt(PLAINTEXT, _public(RSA_KID_KEYS[1]), "RSA-OAEP", "A128GCM")
+    assert decrypt(token, RSA_KID_KEYS) == PLAINTEXT
+
+
+def test_jwe_kid_unknown():
+    token = encrypt(PLAINTEXT, RSA_KID_KEYS[1], "RSA-OAEP", "A128GCM")
+    with pytest.raises(KeyNotFound):
+        decrypt(token, [RSA_KID_KEYS[0], RSA_KID_KEYS[2]])
+
+
+def test_jwe_kid_key_unsuitable():
+    token = encrypt(PLAINTEXT, RSA_KID_KEYS[1], "RSA-OAEP", "A128GCM")
+    with pytest.raises(KeyNotFound):
+        decrypt(token, [RSA_KID_KEYS[0], _with(RSA_KID_KEYS[1], use="sig"), RSA_KID_KEYS[2]])
+
+
+def _unsuitable_ecdh_keys() -> list[Key]:
+    return [
+        _with(KEYS["P-256"], use="sig"),
+        _with(KEYS["P-256"], alg="ECDH-ES+A128KW"),
+        _with(KEYS["P-256"], key_ops=["encrypt"]),
+        _public(KEYS["P-256"]),
+        KEYS["P-384"],
+        KEYS["Ed25519"],
+        KEYS["RSA"],
+        KEYS["oct"],
+    ]
+
+
+def test_jwe_no_kid_skips_unsuitable_keys():
+    token = encrypt(PLAINTEXT, KEYS["P-256"], "ECDH-ES", "A128GCM")
+    keys = [*_unsuitable_ecdh_keys(), _with(KEYS["P-256"], use="enc", alg="ECDH-ES", key_ops=["deriveKey"])]
+    assert decrypt(token, keys) == PLAINTEXT
+
+
+def test_jwe_no_kid_no_suitable_key():
+    token = encrypt(PLAINTEXT, KEYS["P-256"], "ECDH-ES", "A128GCM")
+    with pytest.raises(KeyNotFound):
+        decrypt(token, _unsuitable_ecdh_keys())
+
+
+def test_jwe_no_kid_suitable_keys_fail():
+    token = encrypt(PLAINTEXT, KEYS["P-256"], "ECDH-ES", "A128GCM")
+    with pytest.raises(DecryptionError):
+        decrypt(token, [OTHER_KEYS["P-256"], _with(OTHER_KEYS["P-256"], use="enc")])
+
+
+def test_jwe_no_kid_skips_wrong_key():
+    token = encrypt(PLAINTEXT, KW_KEYS["A128KW"], "A128KW", "A128GCM")
+    assert decrypt(token, [key_from_secret(bytes(32)), KW_KEYS["A128KW"]]) == PLAINTEXT
+
+
+def test_jwe_no_kid_tries_keys_in_turn():
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM")
+    assert decrypt(token, [OTHER_KEYS["RSA"], KEYS["RSA"]]) == PLAINTEXT
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        _with(KEYS["RSA"], use="sig"),
+        _with(KEYS["RSA"], alg="RSA-OAEP-256"),
+        _with(KEYS["RSA"], key_ops=["decrypt"]),
+        KEYS["P-256"],
+        KEYS["Ed25519"],
+    ],
+)
+def test_jwe_encrypt_with_unsuitable_key(key):
+    with pytest.raises(KeyNotFound):
+        encrypt(PLAINTEXT, key, "RSA-OAEP", "A128GCM")
+
+
+@pytest.mark.parametrize(
+    "key,alg",
+    [
+        (key_from_pem((BASE_PATH / "data/keys/rsa.key").read_bytes()), "RSA-OAEP"),
+        (key_from_jwk({"kty": "oct", "k": _b64(bytes(range(1, 33)))}), "A128KW"),
+    ],
+    ids=["rsa", "raw-oct"],
+)
+def test_jwe_key_size(key, alg):
+    with pytest.raises(JoseError):
+        encrypt(PLAINTEXT, key, alg, "A128GCM")
+
+
+def test_jwe_zip():
+    token = encrypt(PLAINTEXT * 100, KEYS["RSA"], "RSA-OAEP", "A128GCM", headers={"zip": "DEF"})
+    assert _header(token)["zip"] == "DEF"
+    assert decrypt(token, [KEYS["RSA"]]) == PLAINTEXT * 100
+
+
+def test_jwe_zip_over_inflate_limit():
+    token = encrypt(b"a" * 300 * 1024, KEYS["RSA"], "RSA-OAEP", "A128GCM", headers={"zip": "DEF"})
+    with pytest.raises(JoseError):
+        decrypt(token, [KEYS["RSA"]])
+
+
+@pytest.mark.parametrize("alg,error", [("RSA-OAEP", JoseError), ("RSA1_5", DecryptionError)])
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_jwe_zip_invalid_deflate(monkeypatch, alg, error):
+    monkeypatch.setattr(DeflateZipModel, "compress", lambda self, data: data)
+    token = encrypt(b"\xff" * 16, KEYS["RSA"], alg, "A128GCM", headers={"zip": "DEF"}, allow_rsa1_5=True)
+    with pytest.raises(error) as exc:
+        decrypt(token, [KEYS["RSA"]], allow_rsa1_5=True)
+    assert exc.type is error
+
+
+def test_jwe_unknown_zip():
+    with pytest.raises(UnsupportedAlgorithm):
+        encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM", headers={"zip": "GZIP"})
+
+
+RFC7516_A2_KEY = {
+    "kty": "RSA",
+    "n": "sXchDaQebHnPiGvyDOAT4saGEUetSyo9MKLOoWFsueri23bOdgWp4Dy1WlUzewbgBHod5pcM9H95GQRV3JDXboIRROSBigeC5yjU1hGzHHyXs"
+    "s8UDprecbAYxknTcQkhslANGRUZmdTOQ5qTRsLAt6BTYuyvVRdhS8exSZEy_c4gs_7svlJJQ4H9_NxsiIoLwAEk7-Q3UXERGYw_75IDrGA84-lA_"
+    "-Ct4eTlXHBIY2EaV7t7LjJaynVJCpkv4LKjTTAumiGUIuQhrNhZLuF_RJLqHpM2kgWFLU7-VTdL1VbC2tejvcI2BlMkEpk1BzBZI0KQB0GaDWFLN"
+    "-aEAw3vRw",
+    "e": "AQAB",
+    "d": "VFCWOqXr8nvZNyaaJLXdnNPXZKRaWCjkU5Q2egQQpTBMwhprMzWzpR8Sxq1OPThh_J6MUD8Z35wky9b8eEO0pwNS8xlh1lOFRRBoNqDIKVOku"
+    "0aZb-rynq8cxjDTLZQ6Fz7jSjR1Klop-YKaUHc9GsEofQqYruPhzSA-QgajZGPbE_0ZaVDJHfyd7UUBUKunFMScbflYAAOYJqVIVwaYR5zWEEceUj"
+    "NnTNo_CVSj-VvXLO5VZfCUAVLgW4dpf1SrtZjSt34YLsRarSb127reG_DUwg9Ch-KyvjT1SkHgUWRVGcyly7uvVGRSDwsXypdrNinPA4jlhoNdizK"
+    "2zF2CWQ",
+    "p": "9gY2w6I6S6L0juEKsbeDAwpd9WMfgqFoeA9vEyEUuk4kLwBKcoe1x4HG68ik918hdDSE9vDQSccA3xXHOAFOPJ8R9EeIAbTi1VwBYnbTp87X-"
+    "xcPWlEPkrdoUKW60tgs1aNd_Nnc9LEVVPMS390zbFxt8TN_biaBgelNgbC95sM",
+    "q": "uKlCKvKv_ZJMVcdIs5vVSU_6cPtYI1ljWytExV_skstvRSNi9r66jdd9-yBhVfuG4shsp2j7rGnIio901RBeHo6TPKWVVykPu1iYhQXw1jIAB"
+    "fw-MVsN-3bQ76WLdt2SDxsHs7q7zPyUyHXmps7ycZ5c72wGkUwNOjYelmkiNS0",
+    "dp": "w0kZbV63cVRvVX6yk3C8cMxo2qCM4Y8nsq1lmMSYhG4EcL6FWbX5h9yuvngs4iLEFk6eALoUS4vIWEwcL4txw9LsWH_zKI-hwoReoP77cOd"
+    "SL4AVcraHawlkpyd2TWjE5evgbhWtOxnZee3cXJBkAi64Ik6jZxbvk-RR3pEhnCs",
+    "dq": "o_8V14SezckO6CNLKs_btPdFiO9_kC1DsuUTd2LAfIIVeMZ7jn1Gus_Ff7B7IVx3p5KuBGOVF8L-qifLb6nQnLysgHDh132NDioZkhH7mI7"
+    "hPG-PYE_odApKdnqECHWw0J-F0JWnUd6D2B_1TvF9mXA2Qx-iGYn8OVV1Bsmp6qU",
+    "qi": "eNho5yRBEBxhGBtQRww9QirZsB66TrfFReG_CcteI1aCneT0ELGhYlRlCtUkTRclIfuEPmNsNDPbLoLqqCVznFbvdB7x-Tl-m0l_eFTj2Ki"
+    "qwGqE9PZB9nNTwMVvH3VRRSLWACvPnSiwP8N5Usy-WRXS-V7TbpxIhvepTfE0NNo",
+}
+RFC7516_A2_TOKEN = (
+    "eyJhbGciOiJSU0ExXzUiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0."
+    "UGhIOguC7IuEvf_NPVaXsGMoLOmwvc1GyqlIKOK1nN94nHPoltGRhWhw7Zx0-kFm1NJn8LE9XShH59_i8J0PH5ZZyNfGy2xGdULU7sHNF6Gp2vPLg"
+    "NZ__deLKxGHZ7PcHALUzoOegEI-8E66jX2E4zyJKx-YxzZIItRzC5hlRirb6Y5Cl_p-ko3YvkkysZIFNPccxRU7qve1WYPxqbb2Yw8kZqa2rMWI5ng"
+    "8OtvzlV7elprCbuPhcCdZ6XDP0_F8rkXds2vE4X-ncOIM8hAYHHi29NX0mcKiRaD0-D-ljQTP-cFPgwCp6X-nZZd9OHBv-B3oWh2TbqmScqXMR4gp_A."
+    "AxY8DCtDaGlsbGljb3RoZQ."
+    "KDlTtXchhZTGufMYmOYGS4HffxPSUrfmqCHXaI9wOGY."
+    "9hH0vgRfYgPnAHOd8stkvw"
+)
+RFC7516_A3_TOKEN = (
+    "eyJhbGciOiJBMTI4S1ciLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0."
+    "6KB707dM9YTIgHtLvtgWQ8mKwboJW3of9locizkDTHzBC2IlrT1oOQ."
+    "AxY8DCtDaGlsbGljb3RoZQ."
+    "KDlTtXchhZTGufMYmOYGS4HffxPSUrfmqCHXaI9wOGY."
+    "U0m_YmjN04DJvceFICbCVQ"
+)
+
+
+def test_jwe_rfc7516_a2_rsa1_5():
+    with pytest.warns(UserWarning, match="RSA1_5"):
+        assert decrypt(RFC7516_A2_TOKEN, [key_from_jwk(RFC7516_A2_KEY)], allow_rsa1_5=True) == PLAINTEXT
+
+
+def test_jwe_rfc7516_a3_a128kw():
+    assert decrypt(RFC7516_A3_TOKEN, [key_from_jwk({"kty": "oct", "k": "GawgguFyGrWKav7AX4VKUg"})]) == PLAINTEXT
+
+
+def test_jwe_custom_header():
+    headers = {"foo": "bar", "alg": "dir", "enc": "A256GCM", "kid": "x"}
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM", headers=headers)
+    assert _header(token) == {"foo": "bar", "alg": "RSA-OAEP", "enc": "A128GCM", "kid": "x"}
+    assert decrypt(token, [_with(KEYS["RSA"], kid="x")]) == PLAINTEXT
+
+
+def test_jwe_key_kid_overrides_header_kid():
+    token = encrypt(PLAINTEXT, _with(KEYS["RSA"], kid="k1"), "RSA-OAEP", "A128GCM", headers={"kid": "x"})
+    assert _header(token)["kid"] == "k1"
+
+
+def test_jwe_large_key():
+    key = key_from_pem((BASE_PATH / "data/keys/rsa8192.key").read_bytes())
+    assert decrypt(encrypt(PLAINTEXT, key, "RSA-OAEP", "A128GCM"), [key]) == PLAINTEXT
+
+
+def test_jwe_plaintext_within_limits():
+    plaintext = b"a" * 1024 * 1024
+    assert decrypt(encrypt(plaintext, KEYS["RSA"], "RSA-OAEP", "A128GCM"), [KEYS["RSA"]]) == plaintext
+
+
+def test_jwe_oversized_ciphertext():
+    token = encrypt(b"a" * (1024 * 1024 + 1), KEYS["RSA"], "RSA-OAEP", "A128GCM")
+    with pytest.raises(JoseError) as exc:
+        decrypt(token, [KEYS["RSA"]])
+    assert exc.type is JoseError
+
+
+def test_jwe_oversized_encrypted_key():
+    segments = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM").split(".")
+    segments[1] = "A" * (2 * 1024 + 1)
+    with pytest.raises(JoseError) as exc:
+        decrypt(".".join(segments), [KEYS["RSA"]])
+    assert exc.type is JoseError
+
+
+def test_jwe_oversized_header():
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM", headers={"foo": "a" * 8 * 1024})
+    with pytest.raises(JoseError) as exc:
+        decrypt(token, [KEYS["RSA"]])
+    assert exc.type is JoseError
 
 
 def _hs256_with_header(header: dict[str, Any], secret: bytes) -> str:
