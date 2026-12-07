@@ -17,8 +17,15 @@ The format is based on the [KeepAChangeLog] project.
 
 ### Fixed
 - [#915]: Honor `capabilities` and `jwks_uri` in `oic.oic.provider.Provider.__init__`
+- [GHSA-m67h-6cwm-fgg8]: The OpenID Connect provider (`oic.oic.provider.Provider`) and the OAuth2 provider
+  (`oic.oauth2.provider.Provider`) ignored PKCE. They now require a matching `code_verifier` for codes issued with a
+  `code_challenge`, reject a `code_verifier` for codes issued without one (400 `invalid_grant`), and reject an
+  unsupported `code_challenge_method` (such as `plain`) at the authorization endpoint with `invalid_request`. The PKCE
+  checks moved from `oic.extension.provider.Provider` to `oic.oauth2.provider.Provider.check_pkce`. The providers
+  now announce the supported methods in `code_challenge_methods_supported` of their metadata.
 
 [#915]: https://github.com/CZ-NIC/pyoidc/issues/915
+[GHSA-m67h-6cwm-fgg8]: https://github.com/CZ-NIC/pyoidc/security/advisories/GHSA-m67h-6cwm-fgg8
 
 ## 1.8.0 2026-12-01
 

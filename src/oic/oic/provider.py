@@ -940,6 +940,10 @@ class Provider(AProvider):
         except KeyError:
             return error_response("invalid_grant", descr="Code is invalid")
 
+        resp = self.check_pkce(_info, areq)
+        if resp is not None:
+            return resp
+
         # If redirect_uri was in the initial authorization request verify that it is here as well
         # Mismatch would raise in oic.oauth2.provider.Provider.token_endpoint
         if "redirect_uri" in _info and "redirect_uri" not in areq:

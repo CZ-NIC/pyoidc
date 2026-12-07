@@ -883,6 +883,7 @@ class ProviderConfigurationResponse(Message):
         "frontchannel_logout_session_supported": SINGLE_OPTIONAL_BOOLEAN,
         "backchannel_logout_supported": SINGLE_OPTIONAL_BOOLEAN,
         "backchannel_logout_session_supported": SINGLE_OPTIONAL_BOOLEAN,
+        "code_challenge_methods_supported": OPTIONAL_LIST_OF_STRINGS,
     }
     c_default = {
         "version": "3.0",
