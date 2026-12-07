@@ -7,6 +7,8 @@ The format is based on the [KeepAChangeLog] project.
 
 ## Unreleased
 
+## 1.8.1 2026-12-07
+
 ### Added
 - [#915]: Add `OauthProviderSettings.capabilities` (and inherit it in `OicProviderSettings`) to configure
   provider capabilities via the settings object
