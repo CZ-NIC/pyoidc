@@ -7,6 +7,12 @@ The format is based on the [KeepAChangeLog] project.
 
 ## Unreleased
 
+### Added
+- [#917]: Add `oic.jose`, a wrapper around joserfc for JOSE keys (JWK, JWKS, PEM) and JWS signing and verification;
+  it is not used by the rest of `oic` yet
+
+[#917]: https://github.com/CZ-NIC/pyoidc/pull/917
+
 ## 1.8.1 2026-12-07
 
 ### Added
