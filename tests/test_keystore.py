@@ -14,7 +14,7 @@ import responses
 from freezegun import freeze_time
 
 from oic.exception import PyoidcError
-from oic.jose import BadSignature, Key, KeyFormatError, key_from_pem, key_from_secret, sign, verify
+from oic.jose import BadSignature, Key, KeyFormatError, key_from_jwk, key_from_pem, key_from_secret, sign, verify
 from oic.utils import keystore
 from oic.utils.keystore import MAX_JWKS_SIZE, FetchedJWKS, JWKSFetcher, KeyStore, KeyStoreError
 
@@ -884,7 +884,160 @@ def test_integration_verify():
     assert verify(token, store.keys(ISSUER), ["RS256"]) == b"payload"
 
 
+KEYJAR_DUMP: dict[str, Any] = json.loads((BASE_PATH / "data/keyjar_dump.json").read_text())
+
+
+def _without(jwk: dict[str, Any], *members: str) -> dict[str, Any]:
+    return {member: value for member, value in jwk.items() if member not in members}
+
+
+def _is_private(key: Key) -> bool:
+    return key.kty == "oct" or "d" in key.to_dict(private=True)
+
+
+def _summary(keys: list[Key]) -> list[dict[str, Any]]:
+    return [{"kid": key.kid, "thumbprint": key.thumbprint(), "private": _is_private(key)} for key in keys]
+
+
+@pytest.mark.parametrize("serialize", [lambda dump: dump, json.dumps], ids=["dict", "json"])
+def test_restore_keyjar_dump(serialize):
+    store = KeyStore()
+    store.restore(serialize(KEYJAR_DUMP["dump"]))
+    assert store.issuers() == list(KEYJAR_DUMP["expected"])
+    for issuer, expected in KEYJAR_DUMP["expected"].items():
+        assert _summary(store.keys(issuer)) == expected
+        restored = [key.to_dict(private=True) for key in store.keys(issuer)]
+        for jwk, restored_jwk in zip(KEYJAR_DUMP["dump"][issuer], restored, strict=True):
+            assert jwk.items() <= restored_jwk.items()
+
+
+@pytest.mark.parametrize("dump", ["{not json", "[" * 100000 + "]" * 100000], ids=["not-json", "deeply-nested"])
+def test_restore_invalid_json(dump):
+    with pytest.raises(KeyFormatError):
+        KeyStore().restore(dump)
+
+
+def test_restore_appends():
+    store = KeyStore()
+    store.add_jwks(ISSUER, _jwks("existing"))
+    store.restore(KEYJAR_DUMP["dump"])
+    assert _kids(store.keys(ISSUER)) == ["existing", "op-rsa", "op-ec", None]
+
+
+def test_restore_empty():
+    store = KeyStore()
+    store.restore({})
+    assert store.issuers() == []
+    store.restore({ISSUER: []})
+    assert ISSUER in store
+    assert store.keys(ISSUER) == []
+
+
+@pytest.mark.parametrize("dump", [[], json.dumps([]), {ISSUER: {"keys": []}}], ids=["list", "json-list", "not-list"])
+def test_restore_bad_shape(dump):
+    with pytest.raises(KeyFormatError):
+        KeyStore().restore(dump)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"kty": "foo"},
+        "junk",
+        {**_jwk("a"), "inactive_since": "yesterday"},
+        {**_jwk("a"), "inactive_since": True},
+        {**_jwk("a"), "inactive_since": float("nan")},
+        {**_jwk("a"), "inactive_since": float("inf")},
+        {**_without(_jwk("a", private=True), "dp", "dq", "qi"), "p": 5},
+    ],
+    ids=[
+        "kty",
+        "not-object",
+        "inactive-since",
+        "inactive-since-bool",
+        "inactive-since-nan",
+        "inactive-since-inf",
+        "rsa-prime",
+    ],
+)
+def test_restore_bad_key(bad):
+    with pytest.raises(KeyFormatError, match=r"Key 1 of issuer 'https://op.example.com'"):
+        KeyStore().restore({ISSUER: [_jwk("a"), bad]})
+
+
+def test_restore_bad_key_leaves_store_unchanged():
+    store = KeyStore()
+    store.add_jwks(ISSUER, _jwks("existing"))
+    with pytest.raises(KeyFormatError):
+        store.restore({ISSUER: [_jwk("a")], "https://rp.example.com": [{"kty": "foo"}]})
+    assert store.issuers() == [ISSUER]
+    assert _kids(store.keys(ISSUER)) == ["existing"]
+
+
+def test_dump_round_trip():
+    store = KeyStore()
+    store.add_jwks("", {"keys": [_jwk("rsa", private=True), _jwk("old", private=True)]})
+    store.add_secret("", b"s3cr3t")
+    store.add_jwks_uri(ISSUER, JWKS_URI)
+    with freeze_time("2026-01-01"):
+        store.deactivate("", "old")
+    dump = store.dump()
+    restored = KeyStore()
+    restored.restore(json.loads(json.dumps(dump)))
+    assert restored.issuers() == [""]
+    assert _summary(restored.keys("", include_inactive=True)) == _summary(store.keys("", include_inactive=True))
+    assert _kids(restored.keys("")) == ["rsa", None]
+    assert restored.dump() == dump
+    assert dump[""][1]["inactive_since"] == 1767225600.0
+    assert "inactive_since" not in dump[""][0]
+    assert "d" in dump[""][0]
+
+
+def test_dump_round_trip_keeps_oct_origin():
+    store = KeyStore()
+    store.add_secret("", b"s3cr3t", use="enc")
+    store.add_jwks("", {"keys": [{"kty": "oct", "k": "GawgguFyGrWKav7AX4VKUg", "kid": "raw"}]})
+    dump = store.dump()
+    assert "raw" not in dump[""][0]
+    assert dump[""][1]["raw"] is True
+    restored = KeyStore()
+    restored.restore(json.loads(json.dumps(dump)))
+    assert [key.from_secret for key in restored.keys("")] == [True, False]
+    assert restored.dump() == dump
+
+
+def test_restore_unmarked_oct_as_secret():
+    store = KeyStore()
+    store.restore({ISSUER: [{"kty": "oct", "k": "GawgguFyGrWKav7AX4VKUg", "kid": "a"}]})
+    key = store.keys(ISSUER)[0]
+    assert key.from_secret
+    assert key.kid == "a"
+
+
+def test_restore_raw_not_boolean():
+    with pytest.raises(KeyFormatError):
+        KeyStore().restore({ISSUER: [{"kty": "oct", "k": "GawgguFyGrWKav7AX4VKUg", "raw": "yes"}]})
+
+
+def test_dump_omits_remote_keys():
+    store = _remote_store()
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, JWKS_URI, json=_jwks("remote"))
+        store.keys(ISSUER)
+    assert store.dump() == {}
+
+
 def test_load_jwks_file():
     store = KeyStore()
     store.add_jwks(ISSUER, (BASE_PATH / "jwks/jwks0.json").read_text())
     assert _kids(store.keys(ISSUER)) == ["abc"]
+
+
+def test_restored_key_interop():
+    store = KeyStore()
+    store.restore(KEYJAR_DUMP["dump"])
+    signing_key = store.key_by_kid("", "rsa-sig")
+    assert signing_key is not None
+    public_jwk = _without(KEYJAR_DUMP["dump"][""][0], "d", "p", "q")
+    token = sign(b"payload", signing_key, "RS256")
+    assert verify(token, [key_from_jwk(public_jwk)], ["RS256"]) == b"payload"

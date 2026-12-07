@@ -1,7 +1,9 @@
 """Per-issuer store of `oic.jose` keys, with remote JWKS fetched by `JWKSFetcher`."""
 
+import base64
 import json
 import logging
+import math
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -23,6 +25,11 @@ REFETCH_INTERVAL = 60
 # Maximal size in bytes of a remote JWKS body, a denial-of-service bound: real JWKS hold a handful of keys, and even
 # ML-DSA-87 public keys (2592 bytes, a JWK of about 3.6 kB) fit about 290 times
 MAX_JWKS_SIZE = 1024 * 1024
+
+# Extra JWK member that carries the inactive state of a dumped key
+INACTIVE_SINCE = "inactive_since"
+# Extra JWK member that marks a dumped oct key as a raw AES key; an unmarked oct key is restored as a secret
+RAW = "raw"
 
 
 class KeyStoreError(PyoidcError):
@@ -277,6 +284,39 @@ class KeyStore:
         now = time.time()
         issuer_keys.local = _active_since(issuer_keys.local, now - older_than)
 
+    def dump(self) -> dict[str, list[dict[str, Any]]]:
+        """Return local keys per issuer as private JWKs, for `restore`.
+
+        Remote keys and issuers without local keys are left out; an inactive key has an extra `inactive_since` member
+        and an oct key not added as a secret has an extra `raw` member.
+        """
+        return {
+            issuer: [_entry_to_jwk(entry) for entry in issuer_keys.local]
+            for issuer, issuer_keys in self._issuers.items()
+            if issuer_keys.local
+        }
+
+    def restore(self, dump: Mapping[str, Any] | str) -> None:
+        """Add local keys from `dump` output or an old `KeyJar.dump()`, as a dict or JSON string.
+
+        Raises:
+            KeyFormatError: The dump is malformed or one of its keys fails to load.
+        """
+        if isinstance(dump, str):
+            try:
+                dump = json.loads(dump)
+            except (ValueError, RecursionError) as exc:
+                raise KeyFormatError("Invalid key store dump JSON") from exc
+        if not isinstance(dump, Mapping):
+            raise KeyFormatError("Key store dump must be an object")
+        entries = {}
+        for issuer, jwks in dump.items():
+            if not isinstance(jwks, list):
+                raise KeyFormatError("Keys of issuer {!r} must be a list".format(issuer))
+            entries[issuer] = [_entry_from_jwk(issuer, index, jwk) for index, jwk in enumerate(jwks)]
+        for issuer, issuer_entries in entries.items():
+            self._issuer(issuer).local.extend(issuer_entries)
+
     def _find(self, issuer: str) -> _IssuerKeys | None:
         """Return keys of `issuer`, tolerating one trailing-slash difference."""
         if issuer in self._issuers or issuer in ("", "/"):
@@ -362,6 +402,53 @@ def _load_entries(entries: list[Any], uri: str) -> list[Key]:
         except KeyFormatError as exc:
             logger.warning("Skipping key from %s: %s", uri, exc)
     return keys
+
+
+def _entry_to_jwk(entry: _Entry) -> dict[str, Any]:
+    jwk = entry.key.to_dict(private=True)
+    if entry.key.kty == "oct" and not entry.key.from_secret:
+        jwk[RAW] = True
+    return jwk if entry.inactive_since is None else {**jwk, INACTIVE_SINCE: entry.inactive_since}
+
+
+def _entry_from_jwk(issuer: str, index: int, jwk: Any) -> _Entry:
+    try:
+        if not isinstance(jwk, dict):
+            raise KeyFormatError("not an object")
+        members = dict(jwk)
+        inactive_since = members.pop(INACTIVE_SINCE, None)
+        if inactive_since is not None and (
+            isinstance(inactive_since, bool)
+            or not isinstance(inactive_since, (int, float))
+            or not math.isfinite(inactive_since)
+        ):
+            raise KeyFormatError("{} must be a finite number".format(INACTIVE_SINCE))
+        raw = members.pop(RAW, False)
+        if not isinstance(raw, bool):
+            raise KeyFormatError("{} must be a boolean".format(RAW))
+        key = key_from_jwk(_with_rsa_crt(members), from_secret=not raw)
+    except KeyFormatError as exc:
+        raise KeyFormatError("Key {} of issuer {!r} failed to load: {}".format(index, issuer, exc)) from exc
+    return _Entry(key, None if inactive_since is None else float(inactive_since))
+
+
+def _with_rsa_crt(jwk: dict[str, Any]) -> dict[str, Any]:
+    """Add the CRT members `dp`, `dq` and `qi` that `KeyJar.dump()` leaves out of RSA private keys."""
+    if jwk.get("kty") != "RSA" or not {"d", "p", "q"} <= jwk.keys() or {"dp", "dq", "qi"} & jwk.keys():
+        return jwk
+    try:
+        d, p, q = (_b64_to_int(jwk[member]) for member in ("d", "p", "q"))
+        return {**jwk, "dp": _int_to_b64(d % (p - 1)), "dq": _int_to_b64(d % (q - 1)), "qi": _int_to_b64(pow(q, -1, p))}
+    except (ValueError, TypeError, ZeroDivisionError) as exc:
+        raise KeyFormatError("Invalid RSA private key: {}".format(exc)) from exc
+
+
+def _b64_to_int(value: str) -> int:
+    return int.from_bytes(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)), "big")
+
+
+def _int_to_b64(value: int) -> str:
+    return base64.urlsafe_b64encode(value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")).rstrip(b"=").decode()
 
 
 def _matches(key: Key, kid: str | Key) -> bool:

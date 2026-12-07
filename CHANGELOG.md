@@ -20,12 +20,15 @@ The format is based on the [KeepAChangeLog] project.
   `oic.utils.keystore.JWKSFetcher`; it will replace `oic.utils.keyio.KeyJar`. `oic.jose.Key` instances compare
   equal when their JWKs are equal and `oic.jose.keys_from_jwks` skips keys of an unsupported `kty` (e.g. post-quantum `AKP`), which
   `oic.jose.key_from_jwk` rejects with the new `oic.jose.UnsupportedKeyType`
+- [#922]: Add `KeyStore.dump` and `KeyStore.restore`; `restore` also loads `KeyJar.dump()` output without pyjwkest,
+  see the new migration docs
 
 [#917]: https://github.com/CZ-NIC/pyoidc/pull/917
 [#918]: https://github.com/CZ-NIC/pyoidc/pull/918
 [#919]: https://github.com/CZ-NIC/pyoidc/pull/919
 [#920]: https://github.com/CZ-NIC/pyoidc/pull/920
 [#921]: https://github.com/CZ-NIC/pyoidc/pull/921
+[#922]: https://github.com/CZ-NIC/pyoidc/pull/922
 
 ## 1.8.1 2026-12-07
 
