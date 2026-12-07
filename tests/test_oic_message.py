@@ -5,12 +5,10 @@ from urllib.parse import parse_qs, urlencode
 
 import pytest
 from freezegun import freeze_time
-from jwkest import BadSignature
-from jwkest.jwk import SYMKey
-from jwkest.jws import left_hash
 
 from oic import rndstr
 from oic.exception import MessageException, NotForMe
+from oic.jose import BadSignature, UnsupportedAlgorithm, encrypt, key_from_pem, key_from_secret, left_hash
 from oic.oauth2.message import MissingRequiredAttribute, MissingRequiredValue, WrongSigningAlgorithm
 from oic.oic.message import (
     BACK_CHANNEL_LOGOUT_EVENT,
@@ -40,7 +38,7 @@ from oic.oic.message import (
 )
 from oic.utils import time_util
 from oic.utils.jwt import JWT
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import KeyStore
 from oic.utils.time_util import utc_time_sans_frac
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
@@ -551,7 +549,7 @@ class TestAccessTokenResponse:
             "aud": "TestClient",
         }
         idts = IdToken(**idval)
-        key = SYMKey(key="TestPassword")
+        key = key_from_secret(b"TestPassword")
         _signed_jwt = idts.to_jwt(key=[key], algorithm="HS256")
 
         # Mess with the signed id_token
@@ -581,7 +579,7 @@ class TestAccessTokenResponse:
             "aud": "TestClient",
         }
         idts = IdToken(**idval)
-        key = SYMKey(key="TestPassword")
+        key = key_from_secret(b"TestPassword")
         _signed_jwt = idts.to_jwt(key=[key], algorithm="HS256")
 
         _info = {
@@ -695,13 +693,9 @@ def test_verify_id_token():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -729,13 +723,9 @@ def test_verify_id_token_wrong_issuer():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(kj, sign_alg="HS256", iss="https://example.com/as", lifetime=3600)
     _jws = packer.pack(**idt.to_dict())
     msg = AuthorizationResponse(id_token=_jws)
@@ -758,13 +748,9 @@ def test_verify_id_token_wrong_aud():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(kj, sign_alg="HS256", iss="https://example.com/as", lifetime=3600)
     _jws = packer.pack(**idt.to_dict())
     msg = AuthorizationResponse(id_token=_jws)
@@ -787,13 +773,9 @@ def test_verify_id_token_mismatch_aud_azp():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(kj, sign_alg="HS256", iss="https://example.com/as", lifetime=3600)
     _jws = packer.pack(**idt.to_dict())
     msg = AuthorizationResponse(id_token=_jws)
@@ -808,7 +790,7 @@ def test_verify_id_token_mismatch_aud_azp():
 
 def test_verify_id_token_c_hash():
     code = "AccessCode1"
-    lhsh = left_hash(code)
+    lhsh = left_hash(code, "HS256")
 
     idt = IdToken(
         **{
@@ -820,13 +802,9 @@ def test_verify_id_token_c_hash():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -846,7 +824,7 @@ def test_verify_id_token_c_hash():
 
 def test_verify_id_token_c_hash_fail():
     code = "AccessCode1"
-    lhsh = left_hash(code)
+    lhsh = left_hash(code, "HS256")
 
     idt = IdToken(
         **{
@@ -858,13 +836,9 @@ def test_verify_id_token_c_hash_fail():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -885,7 +859,7 @@ def test_verify_id_token_c_hash_fail():
 
 def test_verify_id_token_at_hash():
     token = "AccessTokenWhichCouldBeASignedJWT"
-    lhsh = left_hash(token)
+    lhsh = left_hash(token, "HS256")
 
     idt = IdToken(
         **{
@@ -897,13 +871,9 @@ def test_verify_id_token_at_hash():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -924,7 +894,7 @@ def test_verify_id_token_at_hash():
 def test_verify_id_token_at_hash_fail():
     token = "AccessTokenWhichCouldBeASignedJWT"
     token2 = "ACompletelyOtherAccessToken"
-    lhsh = left_hash(token)
+    lhsh = left_hash(token, "HS256")
 
     idt = IdToken(
         **{
@@ -936,13 +906,9 @@ def test_verify_id_token_at_hash_fail():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -973,13 +939,9 @@ def test_verify_id_token_missing_at_hash():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -1010,13 +972,9 @@ def test_verify_id_token_missing_c_hash():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -1037,9 +995,9 @@ def test_verify_id_token_missing_c_hash():
 
 def test_verify_id_token_at_hash_and_chash():
     token = "AccessTokenWhichCouldBeASignedJWT"
-    at_hash = left_hash(token)
+    at_hash = left_hash(token, "HS256")
     code = "AccessCode1"
-    c_hash = left_hash(code)
+    c_hash = left_hash(code, "HS256")
 
     idt = IdToken(
         **{
@@ -1052,13 +1010,9 @@ def test_verify_id_token_at_hash_and_chash():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(
         kj,
         sign_alg="HS256",
@@ -1086,13 +1040,9 @@ def test_verify_id_token_missing_iss():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(kj, sign_alg="HS256", lifetime=3600)
     _jws = packer.pack(**idt.to_dict())
     msg = AuthorizationResponse(id_token=_jws)
@@ -1116,13 +1066,9 @@ def test_verify_id_token_iss_not_in_keyjar():
         }
     )
 
-    kj = KeyJar()
-    kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-    kj.add_symmetric(
-        "https://sso.qa.7pass.ctf.prosiebensat1.com",
-        "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ",
-        ["sig"],
-    )
+    kj = KeyStore()
+    kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+    kj.add_secret("https://sso.qa.7pass.ctf.prosiebensat1.com", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
     packer = JWT(kj, sign_alg="HS256", lifetime=3600, iss="https://example.com/op")
     _jws = packer.pack(**idt.to_dict())
     msg = AuthorizationResponse(id_token=_jws)
@@ -1143,15 +1089,11 @@ def test_verify_token_encrypted():
         auth_time=1441364872,
         azp="554295ce3770612820620000",
     )
-    kj = KeyJar()
-    kb = KeyBundle()
-    kb.do_local_der(
-        os.path.join(os.path.dirname(__file__), "data", "keys", "cert.key"),
-        "some",
-        ["enc", "sig"],
-    )
-    kj.add_kb("", kb)
-    kj.add_kb("https://sso.qa.7pass.ctf.prosiebensat1.com", kb)
+    kj = KeyStore()
+    with open(os.path.join(os.path.dirname(__file__), "data", "keys", "cert.key"), "rb") as f:
+        key = key_from_pem(f.read())
+    kj.add_keys("", [key])
+    kj.add_keys("https://sso.qa.7pass.ctf.prosiebensat1.com", [key])
 
     packer = JWT(
         kj,
@@ -1168,7 +1110,7 @@ def test_verify_token_encrypted():
         client_id="554295ce3770612820620000",
     )
     assert vidt
-    assert vidt.jwe_header == {"enc": "A128CBC-HS256", "alg": "RSA1_5", "cty": "JWT"}
+    assert vidt.jwe_header == {"enc": "A128CBC-HS256", "alg": "RSA-OAEP", "cty": "JWT"}
 
 
 def test_verify_token_encrypted_no_key():
@@ -1178,15 +1120,11 @@ def test_verify_token_encrypted_no_key():
         auth_time=1441364872,
         azp="554295ce3770612820620000",
     )
-    kj = KeyJar()
-    kb = KeyBundle()
-    kb.do_local_der(
-        os.path.join(os.path.dirname(__file__), "data", "keys", "cert.key"),
-        "some",
-        ["enc", "sig"],
-    )
-    kj.add_kb("", kb)
-    kj.add_kb("https://sso.qa.7pass.ctf.prosiebensat1.com", kb)
+    kj = KeyStore()
+    with open(os.path.join(os.path.dirname(__file__), "data", "keys", "cert.key"), "rb") as f:
+        key = key_from_pem(f.read())
+    kj.add_keys("", [key])
+    kj.add_keys("https://sso.qa.7pass.ctf.prosiebensat1.com", [key])
 
     packer = JWT(
         kj,
@@ -1200,10 +1138,38 @@ def test_verify_token_encrypted_no_key():
     with pytest.raises(VerificationError):
         verify_id_token(
             msg,
-            keyjar=KeyJar(),
+            keyjar=KeyStore(),
             iss="https://sso.qa.7pass.ctf.prosiebensat1.com",
             client_id="554295ce3770612820620000",
         )
+
+
+def _cert_keyjar():
+    kj = KeyStore()
+    with open(os.path.join(os.path.dirname(__file__), "data", "keys", "cert.key"), "rb") as f:
+        key = key_from_pem(f.read())
+    kj.add_keys("", [key])
+    return kj, key
+
+
+def test_verify_id_token_malformed():
+    with pytest.raises(VerificationError, match="Could not parse id_token"):
+        verify_id_token(AuthorizationResponse(id_token="abc.def.ghi"), keyjar=KeyStore())
+
+
+def test_verify_id_token_nested_jwe():
+    kj, key = _cert_keyjar()
+    inner = encrypt(b"{}", key, "RSA-OAEP", "A128CBC-HS256")
+    outer = encrypt(inner.encode(), key, "RSA-OAEP", "A128CBC-HS256")
+    with pytest.raises(VerificationError, match="Could not parse id_token"):
+        verify_id_token(AuthorizationResponse(id_token=outer), keyjar=kj)
+
+
+def test_verify_id_token_rsa1_5_refused():
+    kj, key = _cert_keyjar()
+    token = encrypt(b"{}", key, "RSA1_5", "A128CBC-HS256", allow_rsa1_5=True)
+    with pytest.raises(UnsupportedAlgorithm):
+        verify_id_token(AuthorizationResponse(id_token=token), keyjar=kj)
 
 
 class TestLogoutToken:
@@ -1369,9 +1335,9 @@ class TestLogoutToken:
 class TestBackchannelLogout:
     @pytest.fixture(autouse=True)
     def setup(self):
-        self.kj = KeyJar()
-        self.kj.add_symmetric("", "dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", ["sig"])
-        self.key = self.kj.get_signing_key("oct")
+        self.kj = KeyStore()
+        self.kj.add_secret("", b"dYMmrcQksKaPkhdgRNYk3zzh5l7ewdDJ", use="sig")
+        self.key = self.kj.keys("")
         lt = LogoutToken(
             iss="https://example.com",
             aud=["https://rp.example.org"],
@@ -1419,3 +1385,28 @@ class TestFrontchannelLogout:
         fclr = FrontChannelLogoutRequest()
 
         assert fclr.verify()
+
+
+@freeze_time("2015-12-31")
+def test_id_token_issuer_with_trailing_slash():
+    issuer = "https://login.microsoftonline.com/b4ea3de6-839e-4ad1-ae78-c78e5c0cdc06/v2.0/"
+    keyjar = KeyStore()
+    with open(os.path.join(os.path.dirname(__file__), "jwks", "jwks2.json")) as f:
+        keyjar.add_jwks(issuer, f.read())
+
+    authz_resp = AuthorizationResponse().from_urlencoded(
+        "id_token=eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsIng1dCI6Ik1uQ19WWmNBVGZNNXBPWWlKSE1iYTlnb0VLWSIsImtpZCI6Ik1u"
+        "Q19WWmNBVGZNNXBPWWlKSE1iYTlnb0VLWSJ9.eyJhdWQiOiIwMTZlZDBlNC1mYzUyLTRlYjgtOWVhYy1lODg1MmM4MjEwNTUiLCJpc3Mi"
+        "OiJodHRwczovL2xvZ2luLm1pY3Jvc29mdG9ubGluZS5jb20vYjRlYTNkZTYtODM5ZS00YWQxLWFlNzgtYzc4ZTVjMGNkYzA2L3YyLjAvI"
+        "iwiaWF0IjoxNDM5OTIzNDY5LCJuYmYiOjE0Mzk5MjM0NjksImV4cCI6MTQzOTkyNzM2OSwidmVyIjoiMi4wIiwidGlkIjoiYjRlYTNkZT"
+        "YtODM5ZS00YWQxLWFlNzgtYzc4ZTVjMGNkYzA2Iiwib2lkIjoiNDJjMzliNWUtYmQwNS00YTlhLTlhNWUtMTY5ZDc2N2ZlZjJmIiwicHJ"
+        "lZmVycmVkX3VzZXJuYW1lIjoiaW50ZXJvcEBrYXV0aS5vbm1pY3Jvc29mdC5jb20iLCJzdWIiOiJFWGlaVldjakpsREN1LXZzOUxNb1V3"
+        "ZGRNNEJZZ2ZISzBJNk40dWpXZkRFIiwibmFtZSI6ImludGVyb3AiLCJub25jZSI6IlpkSHRxQWwzR3c4QiJ9.tH4FKM4H9YCHX2XF4V64"
+        "SsLaKh31c0oLpEVlFxFHw8jxL5HujUthZJDUMwngXZ2mPU_1G152ybKiRCV9DKaBh1rFSlZxTDBp0SV_YTwOkGYOt-sOzFUJyvVCjGmRh"
+        "vFkOF1kiT3IYjDoRh72U8pMchj1duWSytLczdOc4LJmg24ya5jwqApuyQu7gVqoDH1kEqBAuhBj3a7ZDwxIt-bTKZklsht0RutZjv4Ckg"
+        "8qJpzWnY7rIjSKFKfEpAAfk_LqWvTktvDMKTHXLxEPVZymoskE1LthtC8AYoNmtVPxgxf87yGCqYZBsuAnVChdnsItXP7tPeqUjC8Lm3J"
+        "jabV-5g&id_token_expires_in=3599&state=6o3FmQ0QZl1zifsE&session_state=d2c97e8a-497c-4ce1-bb10-5058501164eb"
+    )
+
+    assert authz_resp.verify(keyjar=keyjar, skew=100000000)
+    assert authz_resp["id_token"].jws_header["kid"] == "MnC_VZcATfM5pOYiJHMba9goEKY"

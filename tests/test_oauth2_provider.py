@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import logging
@@ -6,8 +7,7 @@ import warnings
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from jwkest import b64e
-from testfixtures import LogCapture
+from testfixtures import LogCapture, StringComparison
 
 from oic import unreserved
 from oic.oauth2.consumer import Consumer
@@ -72,7 +72,7 @@ CDB = {
 
 
 def _s256(verifier):
-    return b64e(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 def _eq(l1, l2):
@@ -338,9 +338,9 @@ class TestProvider:
             (
                 "oic.oauth2",
                 "DEBUG",
-                (
-                    "Verify response with {'client_id': 'client1', 'iss': "
-                    "'https://example.com/as', 'keyjar': <KeyJar(issuers=[])>}"
+                StringComparison(
+                    r"Verify response with \{'allow_rsa1_5': False, 'client_id': 'client1', 'iss': "
+                    r"'https://example\.com/as', 'keyjar': <oic\.utils\.keystore\.KeyStore object at 0x[0-9a-fA-F]+>\}"
                 ),
             ),
         )

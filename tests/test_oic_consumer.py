@@ -7,10 +7,9 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import responses
 from freezegun import freeze_time
-from jwkest import BadSignature
-from jwkest.jwk import SYMKey
 
-from oic.oauth2.message import MissingSigningKey, WrongSigningAlgorithm
+from oic.jose import BadSignature, KeyNotFound, UnsupportedAlgorithm, key_from_pem, key_from_secret
+from oic.oauth2.message import WrongSigningAlgorithm
 from oic.oic import DEF_SIGN_ALG, Server, response_types_to_grant_types
 from oic.oic.consumer import IGNORE, Consumer, clean_response
 from oic.oic.message import (
@@ -23,26 +22,35 @@ from oic.oic.message import (
     RegistrationResponse,
 )
 from oic.utils.authn.client import CLIENT_AUTHN_METHOD
-from oic.utils.keyio import KeyBundle, KeyJar, keybundle_from_local_file
+from oic.utils.keystore import KeyStore
 from oic.utils.sdb import DictSessionBackend, session_get
 from oic.utils.time_util import utc_time_sans_frac
 
 __author__ = "rohe0002"
 
-KC_SYM_VS = KeyBundle({"kty": "oct", "key": "abcdefghijklmnop", "use": "ver"})
-KC_SYM_S = KeyBundle({"kty": "oct", "key": "abcdefghijklmnop", "use": "sig"})
+SYM_SECRET = b"abcdefghijklmnop"
 
 BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "data/keys"))
-KC_RSA = keybundle_from_local_file(os.path.join(BASE_PATH, "rsa.key"), "rsa", ["ver", "sig"])
+with open(os.path.join(BASE_PATH, "rsa.key"), "rb") as _f:
+    RSA_KEY = key_from_pem(_f.read())
 
-SRVKEYS = KeyJar()
-SRVKEYS[""] = [KC_RSA]
-SRVKEYS["client_1"] = [KC_SYM_VS, KC_RSA]
 
-CLIKEYS = KeyJar()
-CLIKEYS["http://localhost:8088"] = [KC_RSA]
-CLIKEYS[""] = [KC_RSA, KC_SYM_VS]
-CLIKEYS["https://example.com"] = [KC_RSA]
+def _srvkeys() -> KeyStore:
+    keyjar = KeyStore()
+    keyjar.add_keys("", [RSA_KEY])
+    keyjar.add_secret("client_1", SYM_SECRET, use="sig")
+    keyjar.add_keys("client_1", [RSA_KEY])
+    return keyjar
+
+
+def _clikeys() -> KeyStore:
+    keyjar = KeyStore()
+    keyjar.add_keys("http://localhost:8088", [RSA_KEY])
+    keyjar.add_keys("", [RSA_KEY])
+    keyjar.add_secret("", SYM_SECRET, use="sig")
+    keyjar.add_keys("https://example.com", [RSA_KEY])
+    return keyjar
+
 
 SERVER_INFO = {
     "version": "3.0",
@@ -131,7 +139,7 @@ class TestOICConsumer:
 
         self.consumer = Consumer(DictSessionBackend(), CONFIG, client_config, SERVER_INFO)
         self.consumer.behaviour = {"request_object_signing_alg": DEF_SIGN_ALG["openid_request_object"]}
-        self.consumer.keyjar = CLIKEYS
+        self.consumer.keyjar = _clikeys()
         self.consumer.redirect_uris = ["https://example.com/cb"]
         self.consumer.authorization_endpoint = "https://example.com/authorization"
         self.consumer.token_endpoint = "https://example.com/token"
@@ -185,7 +193,7 @@ class TestOICConsumer:
 
     def test_begin(self):
         srv = Server()
-        srv.keyjar = SRVKEYS
+        srv.keyjar = _srvkeys()
         sid, location = self.consumer.begin("openid", "code", prompt="login")
         authreq = srv.parse_authorization_request(url=location)
         assert _eq(
@@ -209,7 +217,7 @@ class TestOICConsumer:
 
     def test_no_prompt_value(self):
         srv = Server()
-        srv.keyjar = SRVKEYS
+        srv.keyjar = _srvkeys()
         sid, location = self.consumer.begin("openid", "code")
         authreq = srv.parse_authorization_request(url=location)
 
@@ -223,7 +231,7 @@ class TestOICConsumer:
         self.consumer.consumer_config["temp_path"] = external_path
         self.consumer.consumer_config["authz_page"] = "/authz"
         srv = Server()
-        srv.keyjar = SRVKEYS
+        srv.keyjar = _srvkeys()
 
         sid, location = self.consumer.begin("openid", "code", path="http://localhost:8087")
 
@@ -506,7 +514,7 @@ class TestOICConsumer:
         )
         location = (
             "https://example.com/cb?state=state0&access_token=token&token_type=bearer&scope=openid&id_token={}".format(
-                token.to_jwt(key=[SYMKey(key="hemlig")], algorithm="HS256")
+                token.to_jwt(key=[key_from_secret(b"hemlig")], algorithm="HS256")
             )
         )
         with responses.RequestsMock() as rsps:
@@ -571,7 +579,7 @@ class TestOICConsumer:
         )
         location = (
             "https://example.com/cb?state=state0&access_token=token&token_type=bearer&scope=openid&id_token={}".format(
-                token.to_jwt(key=[SYMKey(key="hemlig")], algorithm="HS256")
+                token.to_jwt(key=[key_from_secret(b"hemlig")], algorithm="HS256")
             )
         )
         with responses.RequestsMock() as rsps:
@@ -614,7 +622,7 @@ class TestOICConsumer:
         )
         assert isinstance(idt, IdToken)
 
-    def test_complete_auth_token_idtoken_none_cipher_code(self):
+    def test_complete_auth_token_idtoken_none_cipher_code_authorization_endpoint(self):
         _state = "state0"
         self.consumer.consumer_config["response_type"] = ["code"]
         self.consumer.registration_response = RegistrationResponse(id_token_signed_response_alg="none")
@@ -640,7 +648,7 @@ class TestOICConsumer:
         # Downgrade the algorithm to `none`
         location = (
             "https://example.com/cb?state=state0&access_token=token&token_type=bearer&scope=openid&id_token={}".format(
-                token.to_jwt(key=KC_RSA.keys(), algorithm="none")
+                token.to_jwt(algorithm="none", allow_none=True)
             )
         )
         with responses.RequestsMock() as rsps:
@@ -661,17 +669,59 @@ class TestOICConsumer:
 
         parsed = urlparse(result.headers["location"])
 
+        # An unsigned ID token is accepted only from the token endpoint
         with freeze_time("2019-08-09 11:00:00"):
-            part = self.consumer.parse_authz(query=parsed.query)
-        assert isinstance(part, tuple)
-        auth = part[0]
-        atr = part[1]
-        idt = part[2]
+            with pytest.raises(UnsupportedAlgorithm):
+                self.consumer.parse_authz(query=parsed.query)
 
-        assert isinstance(auth, AuthorizationResponse)
-        assert isinstance(atr, AccessTokenResponse)
-        assert _eq(atr.keys(), ["access_token", "id_token", "token_type", "state", "scope"])
-        assert isinstance(idt, IdToken)
+    def test_complete_idtoken_none_cipher_token_endpoint(self):
+        _state = "state0"
+        self.consumer.registration_response = RegistrationResponse(id_token_signed_response_alg="none")
+        args = {
+            "client_id": self.consumer.client_id,
+            "response_type": "code",
+            "scope": ["openid"],
+        }
+        token = IdToken(
+            iss="https://example.com",
+            aud="client_1",
+            sub="some_sub",
+            exp=1565348600,
+            iat=1565348300,
+        )
+
+        location = "https://example.com/cb?code=code&state=state0"
+        with responses.RequestsMock() as rsps:
+            rsps.add(
+                responses.GET,
+                "https://example.com/authorization",
+                status=302,
+                headers={"location": location},
+            )
+            rsps.add(
+                responses.POST,
+                "https://example.com/token",
+                content_type="application/json",
+                json={
+                    "access_token": "some_token",
+                    "token_type": "bearer",
+                    "state": "state0",
+                    "scope": "openid",
+                    "id_token": token.to_jwt(algorithm="none", allow_none=True),
+                },
+            )
+            result = self.consumer.do_authorization_request(state=_state, request_args=args)
+            parsed = urlparse(result.headers["location"])
+
+            self.consumer.parse_response(AuthorizationResponse, info=parsed.query, sformat="urlencoded")
+
+            with freeze_time("2019-08-09 11:00:00"):
+                resp = self.consumer.complete(_state)
+
+        assert isinstance(resp, AccessTokenResponse)
+        assert isinstance(resp["id_token"], IdToken)
+        assert resp["id_token"].jws_header == {"alg": "none"}
+        assert resp["id_token"]["sub"] == "some_sub"
 
     def test_complete_auth_token_idtoken_none_cipher_token(self):
         _state = "state0"
@@ -698,7 +748,7 @@ class TestOICConsumer:
         # Downgrade the algorithm to `none`
         location = (
             "https://example.com/cb?state=state0&access_token=token&token_type=bearer&scope=openid&id_token={}".format(
-                token.to_jwt(key=KC_RSA.keys(), algorithm="none")
+                token.to_jwt(algorithm="none", allow_none=True)
             )
         )
         with responses.RequestsMock() as rsps:
@@ -720,7 +770,7 @@ class TestOICConsumer:
         parsed = urlparse(result.headers["location"])
 
         with freeze_time("2019-08-09 11:00:00"):
-            with pytest.raises(WrongSigningAlgorithm):
+            with pytest.raises(UnsupportedAlgorithm):
                 self.consumer.parse_authz(query=parsed.query)
 
     def test_complete_auth_token_idtoken_cipher_downgrade(self):
@@ -746,7 +796,7 @@ class TestOICConsumer:
         # Downgrade the algorithm to `none`
         location = (
             "https://example.com/cb?state=state0&access_token=token&token_type=bearer&scope=openid&id_token={}".format(
-                token.to_jwt(key=KC_RSA.keys(), algorithm="none")
+                token.to_jwt(algorithm="none", allow_none=True)
             )
         )
         with responses.RequestsMock() as rsps:
@@ -1071,7 +1121,7 @@ class TestOICConsumer:
         }
         idts = IdToken(**idval)
 
-        _signed_jwt = idts.to_jwt(key=[SYMKey(key="TestPassword")], algorithm="HS256")
+        _signed_jwt = idts.to_jwt(key=[key_from_secret(b"TestPassword")], algorithm="HS256")
 
         # Mess with the signed id_token
         p = _signed_jwt.split(".")
@@ -1083,16 +1133,16 @@ class TestOICConsumer:
         _faulty_signed_jwt = self._faulty_id_token()
 
         with pytest.raises(BadSignature):
-            IdToken().from_jwt(_faulty_signed_jwt, key=[SYMKey(key="TestPassword")])
+            IdToken().from_jwt(_faulty_signed_jwt, key=[key_from_secret(b"TestPassword")])
 
         # What if no verification key is given ?
         # Should also result in an exception
-        with pytest.raises(MissingSigningKey):
+        with pytest.raises(KeyNotFound):
             IdToken().from_jwt(_faulty_signed_jwt)
 
     def test_faulty_id_token_in_access_token_response(self):
         c = Consumer(None, None)
-        c.keyjar.add_symmetric("", "TestPassword", ["sig"])
+        c.keyjar.add_secret("", b"TestPassword", use="sig")
 
         _info = {
             "access_token": "accessTok",
@@ -1150,7 +1200,7 @@ class TestOICConsumer:
         }
         idts = IdToken(**idval)
 
-        _signed_jwt = idts.to_jwt(key=KC_RSA.keys(), algorithm="RS256")
+        _signed_jwt = idts.to_jwt(key=[RSA_KEY], algorithm="RS256")
 
         _state = "state"
         self.consumer.sdb[_state] = {"redirect_uris": ["https://example.org/cb"]}

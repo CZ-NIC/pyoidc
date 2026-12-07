@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import hmac
@@ -11,8 +12,6 @@ from functools import cmp_to_key
 from typing import Any, Literal, TypeGuard
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
-from jwkest import b64e, jws
-
 from oic import CC_METHOD, rndstr
 from oic.exception import (
     AuthzError,
@@ -25,6 +24,7 @@ from oic.exception import (
     UnSupported,
     URIError,
 )
+from oic.jose import ALLOWED_SIGNING_ALGS
 from oic.oauth2 import ErrorResponse, Server, error_response, none_response, redirect_authz_error
 from oic.oauth2.message import (
     AccessTokenResponse,
@@ -50,7 +50,7 @@ from oic.utils.http_util import (
     Unauthorized,
     make_cookie,
 )
-from oic.utils.keyio import KeyJar
+from oic.utils.keystore import KeyStore
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed
 from oic.utils.session_backend import AuthnEvent
@@ -281,7 +281,7 @@ class Provider:
         self.session_cookie_name = "pyoic_session"
         self.sso_cookie_name = "pyoidc_sso"
         self.baseurl = baseurl
-        self.keyjar: KeyJar | None = None
+        self.keyjar: KeyStore | None = None
         self.trace = None
         self.events = None
         self.scopes = ["offline_access"]
@@ -427,9 +427,7 @@ class Provider:
         _provider_info = pcr_class(**self.default_capabilities)
         _provider_info["scopes_supported"] = self.scopes
 
-        sign_algs = list(jws.SIGNER_ALGS.keys())
-        sign_algs.remove("none")
-        sign_algs = sorted(sign_algs, key=cmp_to_key(sort_sign_alg))
+        sign_algs = sorted(ALLOWED_SIGNING_ALGS, key=cmp_to_key(sort_sign_alg))
 
         _pat1 = "{}_endpoint_auth_signing_alg_values_supported"
         _pat2 = "{}_endpoint_auth_methods_supported"
@@ -652,7 +650,7 @@ class Provider:
 
         try:
             # verify that the request message is correct
-            areq.verify(keyjar=keyjar, opponent_id=areq["client_id"])
+            areq.verify(keyjar=keyjar, opponent_id=areq["client_id"], allow_rsa1_5=self.settings.allow_rsa1_5)
         except (MissingRequiredAttribute, ValueError, MissingRequiredValue) as err:
             return redirect_authz_error("invalid_request", redirect_uri, "{}".format(err))
 
@@ -1149,7 +1147,7 @@ class Provider:
             return Provider._pkce_error("PKCE check failed")
 
         # Both values are pure ASCII now, so encoding cannot fail
-        _cc = b64e(hash_method(code_verifier.encode("ascii")).digest())
+        _cc = base64.urlsafe_b64encode(hash_method(code_verifier.encode("ascii")).digest()).rstrip(b"=")
         if not hmac.compare_digest(_cc, code_challenge.encode("ascii")):
             logger.error("PKCE Code Challenge check failed")
             return Provider._pkce_error("PKCE check failed")

@@ -9,7 +9,7 @@ import requests
 
 from oic.oauth2.exception import NonFatalException
 from oic.oauth2.util import set_cookie
-from oic.utils.keyio import KeyJar
+from oic.utils.keystore import JWKSFetcher, KeyStore
 from oic.utils.sanitize import sanitize
 from oic.utils.settings import PyoidcSettings
 
@@ -24,7 +24,7 @@ class PBase:
     def __init__(
         self,
         verify_ssl=None,
-        keyjar=None,
+        keyjar: KeyStore | None = None,
         client_cert=None,
         timeout=None,
         settings: PyoidcSettings | None = None,
@@ -77,7 +77,9 @@ class PBase:
             )
             self.settings.timeout = timeout
 
-        self.keyjar = keyjar or KeyJar(verify_ssl=self.settings.verify_ssl)
+        self.keyjar: KeyStore = keyjar or KeyStore(
+            fetcher=JWKSFetcher(verify_ssl=self.settings.verify_ssl, timeout=self.settings.timeout)
+        )
 
         self.cookiejar = cookielib.FileCookieJar()
 

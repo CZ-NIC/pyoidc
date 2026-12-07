@@ -1,4 +1,5 @@
 import base64
+import copy
 import datetime
 import hashlib
 import json
@@ -13,15 +14,27 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import responses
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.keywrap import aes_key_unwrap
 from freezegun import freeze_time
-from jwkest import b64e
-from jwkest.jwe import JWEException, JWEnc
 from requests import ConnectionError
 from requests.exceptions import MissingSchema
 from testfixtures import LogCapture
 
 from oic import rndstr, unreserved
 from oic.exception import FailedAuthentication, InvalidRequest, RedirectURIError
+from oic.jose import (
+    KeyFormatError,
+    KeyNotFound,
+    UnsupportedAlgorithm,
+    decrypt,
+    key_from_jwk,
+    key_from_pem,
+    key_from_secret,
+    peek,
+    verify,
+)
 from oic.oauth2.message import ErrorResponse
 from oic.oic import DEF_SIGN_ALG, make_openid_request
 from oic.oic.consumer import Consumer
@@ -55,7 +68,7 @@ from oic.utils.authn.client import verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import AuthzHandling
 from oic.utils.http_util import CookieDealer, Response
-from oic.utils.keyio import KeyBundle, KeyJar, ec_init, keybundle_from_local_file
+from oic.utils.keystore import KeyStore
 from oic.utils.sdb import AuthnEvent
 from oic.utils.session_backend import DictSessionBackend
 from oic.utils.settings import OicProviderSettings, PyoidcSettings
@@ -87,27 +100,45 @@ CLIENT_CONFIG_2 = {"client_id": "client0", "config": {"issuer": SERVER_INFO["iss
 CLIENT_SECRET = "abcdefghijklmnop"
 CLIENT_ID = "client_1"
 
-KC_SYM = KeyBundle(
-    [
-        {"kty": "oct", "key": CLIENT_SECRET, "use": "ver"},
-        {"kty": "oct", "key": CLIENT_SECRET, "use": "sig"},
-    ]
-)
-KC_SYM2 = KeyBundle(
-    [
-        {"kty": "oct", "key": "drickyoughurt", "use": "sig"},
-        {"kty": "oct", "key": "drickyoughurt", "use": "ver"},
-    ]
-)
-
 BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "data/keys"))
-KC_RSA = keybundle_from_local_file(os.path.join(BASE_PATH, "rsa.key"), "RSA", ["ver", "sig"])
+with open(os.path.join(BASE_PATH, "rsa.key"), "rb") as _keyf:
+    RSA_KEY = key_from_pem(_keyf.read())
+with open(os.path.join(BASE_PATH, "cert.key"), "rb") as _keyf:
+    ENC_KEY = key_from_pem(_keyf.read())
 
-KEYJAR = KeyJar()
-KEYJAR[CLIENT_ID] = [KC_SYM, KC_RSA]
-KEYJAR["number5"] = [KC_SYM2, KC_RSA]
-KEYJAR[""] = KC_RSA
-KEYJAR["https://connect-op.heroku.com"] = KC_RSA
+
+def _keyjar() -> KeyStore:
+    keyjar = KeyStore()
+    keyjar.add_secret(CLIENT_ID, CLIENT_SECRET.encode(), use="sig")
+    keyjar.add_keys(CLIENT_ID, [RSA_KEY])
+    keyjar.add_secret("number5", b"drickyoughurt", use="sig")
+    keyjar.add_keys("number5", [RSA_KEY])
+    keyjar.add_keys("", [RSA_KEY])
+    keyjar.add_keys("https://connect-op.heroku.com", [RSA_KEY])
+    return keyjar
+
+
+def _rsa_jwk() -> dict[str, Any]:
+    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    return key_from_pem(pem).to_dict(private=True)
+
+
+def _ec_sig_jwks() -> dict[str, Any]:
+    pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    return {"keys": [{**key_from_pem(pem).to_dict(private=True), "use": "sig"}]}
+
+
+def _unwrap_with_derived_key(token: str, secret: bytes) -> bytes:
+    """Unwrap the CEK of an A128KW JWE with the key OIDC Core 10.2 derives from `secret`."""
+    encrypted_key = token.split(".")[1]
+    return aes_key_unwrap(
+        hashlib.sha256(secret).digest()[:16], base64.urlsafe_b64decode(encrypted_key + "=" * (-len(encrypted_key) % 4))
+    )
+
 
 CDB: dict[str, dict[str, Any]] = {
     "number5": {
@@ -173,7 +204,7 @@ BASIC_CLIENT0 = "Basic " + base64.b64encode(b"client0:very_secret").decode("asci
 
 
 def _s256(verifier):
-    return b64e(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 def _eq(l1, l2):
@@ -214,7 +245,7 @@ class TestProvider:
             verify_client,
             SYMKEY,
             urlmap=URLMAP,
-            keyjar=KEYJAR,
+            keyjar=_keyjar(),
         )
         self.provider.baseurl = self.provider.name
 
@@ -225,13 +256,13 @@ class TestProvider:
             server_info=SERVER_INFO,
         )
         self.cons.behaviour = {"request_object_signing_alg": DEF_SIGN_ALG["openid_request_object"]}
-        self.cons.keyjar[""] = KC_RSA
-        self.cons.keyjar.import_jwks(self.provider.keyjar.export_jwks(), self.cons.issuer)
+        self.cons.keyjar.add_keys("", [RSA_KEY])
+        self.cons.keyjar.add_jwks(self.cons.issuer, self.provider.keyjar.export_jwks())
         self.cons.provider_info = ProviderConfigurationResponse(issuer=SERVER_INFO["issuer"])
 
         self.cons2 = Consumer({}, CONSUMER_CONFIG.copy(), CLIENT_CONFIG_2, server_info=SERVER_INFO)
         self.cons2.behaviour = {"request_object_signing_alg": DEF_SIGN_ALG["openid_request_object"]}
-        self.cons2.keyjar[""] = KC_RSA
+        self.cons2.keyjar.add_keys("", [RSA_KEY])
 
     def test_authorization_endpoint(self):
         bib = {
@@ -282,7 +313,7 @@ class TestProvider:
         req = AuthorizationRequest(**bib)
         # want to be someone else !
         ic = {"sub": {"value": "userX"}}
-        _keys = self.provider.keyjar.get_signing_key(key_type="RSA")
+        _keys = self.provider.keyjar.keys("")
         req["request"] = make_openid_request(req, _keys, idtoken_claims=ic, request_object_signing_alg="RS256")
 
         with pytest.raises(FailedAuthentication):
@@ -735,7 +766,7 @@ class TestProvider:
         resp = self.provider.code_grant_type(areq)
         atr = AccessTokenResponse().deserialize(resp.message, "json")
         assert _eq(atr.keys(), ["token_type", "id_token", "access_token", "scope"])
-        assert atr.verify(keyjar=KEYJAR)
+        assert atr.verify(keyjar=self.provider.keyjar)
         assert "name" in atr["id_token"]
 
     def test_client_credentials_grant_type(self):
@@ -1020,6 +1051,47 @@ class TestProvider:
         assert resp.headers[0][0] == "WWW-Authenticate"
         assert "error=" not in resp.headers[0][1]
 
+    def _userinfo_response(self, **client_info):
+        self.provider.cdb = copy.deepcopy(self.provider.cdb)
+        self.provider.cdb["number5"].update(client_info)
+        self.cons.client_secret = "drickyoughurt"
+        self.cons.config["response_type"] = ["token"]
+        self.cons.config["request_method"] = "parameter"
+        state, location = self.cons.begin("openid", "token", path="http://localhost:8087")
+        resp = self.provider.authorization_endpoint(request=urlparse(location).query)
+        atr = AuthorizationResponse().deserialize(urlparse(resp.message).fragment, "urlencoded")
+        uir = UserInfoRequest(access_token=atr["access_token"], schema="openid")
+        return self.provider.userinfo_endpoint(request=uir.to_urlencoded())
+
+    @pytest.mark.parametrize(
+        "alg,key", [("RS256", RSA_KEY), ("HS256", key_from_secret(b"drickyoughurt")), ("none", None)]
+    )
+    def test_userinfo_endpoint_signed(self, alg, key):
+        resp = self._userinfo_response(client_id="number5", userinfo_signed_response_alg=alg)
+        assert resp.status_code == 200
+        assert peek(resp.message)[0]["alg"] == alg
+        claims = json.loads(verify(resp.message, [key] if key else [], allow_none=alg == "none"))
+        assert claims["name"] == "Linda Lindgren"
+
+    def test_userinfo_endpoint_signed_missing_key(self):
+        resp = self._userinfo_response(userinfo_signed_response_alg="ES256")
+        assert resp.status_code == 400
+        assert json.loads(resp.message) == {"error": "invalid_request", "error_description": "Missing signing key"}
+
+    def test_userinfo_endpoint_encrypted_unsupported_alg(self):
+        resp = self._userinfo_response(
+            userinfo_encrypted_response_alg="RSA1_5", userinfo_encrypted_response_enc="A128CBC-HS256"
+        )
+        assert resp.status_code == 400
+        assert json.loads(resp.message)["error_description"].startswith("Not supported algorithm")
+
+    def test_userinfo_endpoint_encrypted_missing_key(self):
+        resp = self._userinfo_response(
+            userinfo_encrypted_response_alg="ECDH-ES", userinfo_encrypted_response_enc="A128GCM"
+        )
+        assert resp.status_code == 400
+        assert json.loads(resp.message)["error_description"] == "Could not encrypt"
+
     def test_userinfo_endpoint_mising_authn(self):
         authreq = AuthorizationRequest(
             state="state",
@@ -1133,6 +1205,18 @@ class TestProvider:
                 "response_types",
             ],
         )
+
+    @pytest.mark.parametrize("alg, kept", [("RS256", True), ("ES256", False), ("HS256", True)])
+    def test_registration_endpoint_id_token_signing_alg(self, alg, kept):
+        req = RegistrationRequest(
+            redirect_uris=["http://example.com/authz"], response_types=["code"], id_token_signed_response_alg=alg
+        )
+
+        resp = self.provider.registration_endpoint(request=req.to_json())
+
+        regresp = RegistrationResponse().deserialize(resp.message, "json")
+        assert ("id_token_signed_response_alg" in regresp) is kept
+        assert ("id_token_signed_response_alg" in self.provider.cdb[regresp["client_id"]]) is kept
 
     def test_registration_endpoint_post_unicode(self):
         data = (
@@ -1733,10 +1817,64 @@ class TestProvider:
         provider.baseurl = "http://www.example.com"
         provider.key_setup(path, path, sig={"format": "jwk", "alg": "RSA"})
 
-        keys = provider.keyjar.get_signing_key("RSA")
+        keys = provider.keyjar.keys("")
 
-        assert len(keys) == 1
+        assert [key.kty for key in keys] == ["RSA"]
+        assert keys[0].use == "sig"
+        with open(os.path.join(path, "jwks")) as f:
+            assert json.load(f) == provider.keyjar.export_jwks()
         assert provider.jwks_uri == "http://www.example.com/{}/jwks".format(path)
+
+    @staticmethod
+    def _key_setup(path: str, session_db_factory, **kwargs: Any) -> Provider:
+        provider = Provider("pyoicserv", session_db_factory(SERVER_INFO["issuer"]), {}, None, None, None, None, None)
+        provider.baseurl = "http://www.example.com"
+        provider.key_setup(path, path, **kwargs)
+        return provider
+
+    @staticmethod
+    def _vault(tmpdir) -> str:
+        return "." + os.path.splitdrive(tmpdir.strpath)[1].replace(os.path.sep, "/")
+
+    def test_provider_key_setup_reuses_vault_key(self, tmpdir, session_db_factory):
+        path = self._vault(tmpdir)
+        first = self._key_setup(path, session_db_factory, sig={"format": "jwk", "alg": "RSA"})
+        second = self._key_setup(path, session_db_factory, sig={"format": "jwk", "alg": "RSA"})
+
+        assert [key.thumbprint() for key in first.keyjar.keys("")] == [
+            key.thumbprint() for key in second.keyjar.keys("")
+        ]
+
+    def test_provider_key_setup_enc(self, tmpdir, session_db_factory):
+        provider = self._key_setup(
+            self._vault(tmpdir),
+            session_db_factory,
+            sig={"format": "jwk", "alg": "RSA"},
+            enc={"format": "jwk", "alg": "RSA"},
+        )
+
+        sig, enc = provider.keyjar.keys("")
+        assert (sig.use, enc.use) == ("sig", "enc")
+        assert sig.thumbprint() == enc.thumbprint()
+        assert sig.kid != enc.kid
+
+    def test_provider_key_setup_unparseable_vault_key(self, tmpdir, session_db_factory):
+        path = self._vault(tmpdir)
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "pyoidc"), "w") as f:
+            f.write("garbage")
+
+        with pytest.raises(KeyFormatError):
+            self._key_setup(path, session_db_factory, sig={"format": "jwk", "alg": "RSA"})
+        with open(os.path.join(path, "pyoidc")) as f:
+            assert f.read() == "garbage"
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX file permissions")
+    def test_provider_key_setup_private_key_mode(self, tmpdir, session_db_factory):
+        path = self._vault(tmpdir)
+        self._key_setup(path, session_db_factory, sig={"format": "jwk", "alg": "RSA"})
+
+        assert os.stat(os.path.join(path, "pyoidc")).st_mode & 0o777 == 0o600
 
     @pytest.mark.parametrize(
         "uri",
@@ -2081,17 +2219,57 @@ class TestProvider:
 
     def test_key_rollover(self):
         provider2 = Provider("FOOP", {}, {}, None, None, None, None, None)
-        provider2.keyjar = KEYJAR
-        # Number of KeyBundles
-        assert len(provider2.keyjar.issuer_keys[""]) == 1
-        kb = ec_init({"type": "EC", "crv": "P-256", "use": ["sig"]})
-        provider2.do_key_rollover(json.loads(kb.jwks()), "b%d")
-        assert len(provider2.keyjar.issuer_keys[""]) == 2
-        kb = ec_init({"type": "EC", "crv": "P-256", "use": ["sig"]})
-        provider2.do_key_rollover(json.loads(kb.jwks()), "b%d")
-        assert len(provider2.keyjar.issuer_keys[""]) == 3
+        provider2.keyjar = KeyStore()
+        provider2.keyjar.add_keys("", [RSA_KEY])
+        provider2.do_key_rollover(_ec_sig_jwks(), "b%d")
+        first = provider2.keyjar.keys("")[-1]
+        assert first.kid == first.thumbprint()
+        assert provider2.kid["sig"]["EC"] == first.kid
+
+        provider2.do_key_rollover(_ec_sig_jwks(), "b%d")
+        second = provider2.keyjar.keys("")[-1]
+        assert [key.kid for key in provider2.keyjar.keys("")] == [None, second.kid]
+        assert len(provider2.keyjar.keys("", include_inactive=True)) == 3
+        assert [key["kid"] for key in provider2.keyjar.export_jwks()["keys"] if key["kty"] == "EC"] == [second.kid]
+
         provider2.remove_inactive_keys(-1)
-        assert len(provider2.keyjar.issuer_keys[""]) == 2
+        assert [key.kid for key in provider2.keyjar.keys("", include_inactive=True)] == [None, second.kid]
+
+    def test_key_rollover_external_kidless_key(self):
+        provider2 = Provider("FOOP", {}, {}, None, None, None, None, None)
+        provider2.keyjar = KeyStore()
+        old = key_from_jwk({**_rsa_jwk(), "use": "sig"})
+        provider2.keyjar.add_keys("", [old])
+        assert old.kid is None
+
+        provider2.do_key_rollover({"keys": [{**_rsa_jwk(), "use": "sig"}]}, "b%d")
+        (new,) = provider2.keyjar.keys("")
+        assert new is not old
+        assert provider2.keyjar.keys("", include_inactive=True) == [old, new]
+
+    def test_key_rollover_kidless_rsa(self):
+        provider2 = Provider("FOOP", {}, {}, None, None, None, None, None)
+        provider2.keyjar = KeyStore()
+        old_jwks = {"keys": [{**_rsa_jwk(), "use": "sig"}]}
+        new_jwks = {"keys": [{**_rsa_jwk(), "use": "sig"}]}
+        provider2.do_key_rollover(old_jwks, "b%d")
+        (old,) = provider2.keyjar.keys("")
+        assert old.kid == old.thumbprint()
+
+        provider2.do_key_rollover(new_jwks, "b%d")
+        (new,) = provider2.keyjar.keys("")
+        assert new.kid == new.thumbprint() != old.kid
+        assert [key.kid for key in provider2.keyjar.keys("", include_inactive=True)] == [old.kid, new.kid]
+        token = IdToken(iss="FOOP").to_jwt(provider2.keyjar.keys(""), "RS256")
+        assert peek(token)[0]["kid"] == new.kid
+
+    def test_key_rollover_writes_jwks(self, tmpdir):
+        provider2 = Provider("FOOP", {}, {}, None, None, None, None, None)
+        provider2.keyjar = KeyStore()
+        provider2.jwks_name = os.path.join(tmpdir.strpath, "jwks.json")
+        provider2.do_key_rollover(_ec_sig_jwks(), "b%d")
+        with open(provider2.jwks_name) as f:
+            assert json.load(f) == provider2.keyjar.export_jwks()
 
     def test_end_session_endpoint(self):
         # End session not allowed if no cookie and no id_token_hint is sent
@@ -2133,7 +2311,7 @@ class TestProvider:
             verify_client,
             SYMKEY,
             urlmap=URLMAP,
-            keyjar=KEYJAR,
+            keyjar=_keyjar(),
         )
 
         provider.capabilities.update({"check_session_iframe": "https://op.example.com/check_session"})
@@ -2304,6 +2482,28 @@ class TestProvider:
         _, access_grant = self._grant_for_a1b2c3()
         return self.provider.sdb.upgrade_to_token(access_grant, issue_refresh=True)["refresh_token"]
 
+    def _no_id_token_key_for_a1b2c3(self):
+        self.provider.cdb = copy.deepcopy(self.provider.cdb)
+        self.provider.cdb["a1b2c3"]["id_token_signed_response_alg"] = "ES256"  # The provider has no EC key
+
+    def test_token_endpoint_code_id_token_not_signed(self):
+        _, access_grant = self._grant_for_a1b2c3()
+        self._no_id_token_key_for_a1b2c3()
+
+        resp = self.provider.token_endpoint(request=self._code_request(access_grant), authn=BASIC_A1B2C3)
+
+        assert resp.status_code == 400
+        assert json.loads(resp.message)["error_description"] == "Could not sign/encrypt id_token"
+
+    def test_token_endpoint_refresh_id_token_not_signed(self):
+        rareq = RefreshAccessTokenRequest(refresh_token=self._refresh_token_for_a1b2c3())
+        self._no_id_token_key_for_a1b2c3()
+
+        resp = self.provider.token_endpoint(request=rareq.to_urlencoded(), authn=BASIC_A1B2C3)
+
+        assert resp.status_code == 400
+        assert json.loads(resp.message)["error_description"] == "Could not sign/encrypt id_token"
+
     def test_token_endpoint_code_by_owner(self):
         # Control: the client the code was issued to gets its tokens
         _, access_grant = self._grant_for_a1b2c3()
@@ -2454,74 +2654,74 @@ class TestProvider:
         assert payload == "payload"
 
     def test_encrypt_missing_recuperated(self):
-        self.provider.keyjar = KeyJar()  # Empty keyjar, all keys are lost
+        self.provider.keyjar = KeyStore()  # Empty keyjar, all keys are lost
         with open(os.path.join(BASE_PATH, "jwk_enc.json")) as keyf:
             key = keyf.read()
         info = {
             "id_token_encrypted_response_alg": "A128KW",
             "id_token_encrypted_response_enc": "A128CBC-HS256",
             "client_secret": "some_secret",
-            "jwks_uri": "http://example.com/key",
+            "jwks_uri": "https://example.com/key",
         }
         with responses.RequestsMock() as rsps:
             rsps.add(
                 responses.GET,
-                "http://example.com/key",
+                "https://example.com/key",
                 body=key,
                 content_type="application/json",
             )
             payload = self.provider.encrypt("payload", info, "some_client")
-        token = JWEnc().unpack(payload)
-        headers = json.loads(token.protected_header().decode())
+        headers = peek(payload)[0]
         assert headers["alg"] == "A128KW"
         assert headers["enc"] == "A128CBC-HS256"
+        assert len(_unwrap_with_derived_key(payload, b"some_secret")) == 32
 
     def test_encrypt_missing_not_recuperated(self):
-        self.provider.keyjar = KeyJar()  # Empty keyjar, all keys are lost
+        self.provider.keyjar = KeyStore()  # Empty keyjar, all keys are lost
         info = {
             "id_token_encrypted_response_alg": "RSA1_5",
             "id_token_encrypted_response_enc": "A128CBC-HS256",
             "client_secret": "some_secret",
         }
-        with pytest.raises(JWEException):
+        with pytest.raises(KeyNotFound):
             self.provider.encrypt("payload", info, "some_client")
 
     def test_encrypt_userinfo_missing_recuperated(self):
-        self.provider.keyjar = KeyJar()  # Empty keyjar, all keys are lost
+        self.provider.keyjar = KeyStore()  # Empty keyjar, all keys are lost
         with open(os.path.join(BASE_PATH, "jwk_enc.json")) as keyf:
             key = keyf.read()
         info = {
             "userinfo_encrypted_response_alg": "A128KW",
             "userinfo_encrypted_response_enc": "A128CBC-HS256",
             "client_secret": "some_secret",
-            "jwks_uri": "http://example.com/key",
+            "jwks_uri": "https://example.com/key",
         }
         with responses.RequestsMock() as rsps:
             rsps.add(
                 responses.GET,
-                "http://example.com/key",
+                "https://example.com/key",
                 body=key,
                 content_type="application/json",
             )
             payload = self.provider.encrypt("payload", info, "some_client", val_type="userinfo")
-        token = JWEnc().unpack(payload)
-        headers = json.loads(token.protected_header().decode())
+        headers = peek(payload)[0]
         assert headers["alg"] == "A128KW"
         assert headers["enc"] == "A128CBC-HS256"
+        assert len(_unwrap_with_derived_key(payload, b"some_secret")) == 32
 
     def test_encrypt_missing_userinfo_not_recuperated(self):
-        self.provider.keyjar = KeyJar()  # Empty keyjar, all keys are lost
+        self.provider.keyjar = KeyStore()  # Empty keyjar, all keys are lost
         info = {
             "userinfo_encrypted_response_alg": "RSA1_5",
             "userinfo_encrypted_response_enc": "A128CBC-HS256",
             "client_secret": "some_secret",
         }
-        with pytest.raises(JWEException):
+        with pytest.raises(KeyNotFound):
             self.provider.encrypt("payload", info, "some_client", val_type="userinfo")
 
     def test_recuperate_jwks(self):
-        self.provider.keyjar = KeyJar()  # Empty keyjar, all keys are lost
-        with open(os.path.join(BASE_PATH, "jwk_enc.json")) as keyf:
+        self.provider.keyjar = KeyStore()  # Empty keyjar, all keys are lost
+        with open(os.path.join(BASE_PATH, "jwk.json")) as keyf:
             key = keyf.read()
         info = {
             "id_token_encrypted_response_alg": "A128KW",
@@ -2530,37 +2730,133 @@ class TestProvider:
             "jwks": json.loads(key),
         }
         self.provider.recuperate_keys("some_client", info)
-        assert len(self.provider.keyjar.get_issuer_keys("some_client")) == 3
+        assert [(key.kid, key.kty) for key in self.provider.keyjar.keys("some_client")] == [
+            (None, "oct"),
+            ("abc", "RSA"),
+        ]
 
     def test_recuperate_jwks_uri(self):
-        self.provider.keyjar = KeyJar()  # Empty keyjar, all keys are lost
-        with open(os.path.join(BASE_PATH, "jwk_enc.json")) as keyf:
+        self.provider.keyjar = KeyStore()  # Empty keyjar, all keys are lost
+        with open(os.path.join(BASE_PATH, "jwk.json")) as keyf:
             key = keyf.read()
         info = {
             "id_token_encrypted_response_alg": "A128KW",
             "id_token_encrypted_response_enc": "A128CBC-HS256",
             "client_secret": "some_secret",
-            "jwks_uri": "http://example.com/key",
+            "jwks_uri": "https://example.com/key",
         }
         with responses.RequestsMock() as rsps:
             rsps.add(
                 responses.GET,
-                "http://example.com/key",
+                "https://example.com/key",
                 body=key,
                 content_type="application/json",
             )
             self.provider.recuperate_keys("some_client", info)
-            assert len(self.provider.keyjar.get_issuer_keys("some_client")) == 3
+            assert [(key.kid, key.kty) for key in self.provider.keyjar.keys("some_client")] == [
+                (None, "oct"),
+                ("abc", "RSA"),
+            ]
 
     def test_recuperate_none(self):
-        self.provider.keyjar = KeyJar()  # Empty keyjar, all keys are lost
+        self.provider.keyjar = KeyStore()  # Empty keyjar, all keys are lost
         info = {
             "id_token_encrypted_response_alg": "A128KW",
             "id_token_encrypted_response_enc": "A128CBC-HS256",
             "client_secret": "some_secret",
         }
         self.provider.recuperate_keys("some_client", info)
-        assert len(self.provider.keyjar.get_issuer_keys("some_client")) == 2
+        assert [key.kty for key in self.provider.keyjar.keys("some_client")] == ["oct"]
+
+    @pytest.mark.parametrize("val_type", ["id_token", "userinfo"])
+    def test_encrypt_rsa1_5_default(self, val_type):
+        self.provider.keyjar.add_keys("some_client", [RSA_KEY])
+        info = {
+            "{}_encrypted_response_alg".format(val_type): "RSA1_5",
+            "{}_encrypted_response_enc".format(val_type): "A128CBC-HS256",
+        }
+        with pytest.raises(UnsupportedAlgorithm):
+            self.provider.encrypt("payload", info, "some_client", val_type=val_type)
+
+    def test_encrypt_rsa1_5_enabled(self, session_db_factory):
+        provider = Provider(
+            SERVER_INFO["issuer"],
+            session_db_factory(SERVER_INFO["issuer"]),
+            {},
+            None,
+            None,
+            None,
+            None,
+            None,
+            keyjar=KeyStore(),
+            settings=OicProviderSettings(allow_rsa1_5=True),
+        )
+        provider.keyjar.add_keys("some_client", [ENC_KEY])
+        info = {
+            "id_token_encrypted_response_alg": "RSA1_5",
+            "id_token_encrypted_response_enc": "A128CBC-HS256",
+        }
+        with pytest.warns(UserWarning, match="RSA1_5"):
+            payload = provider.encrypt("payload", info, "some_client")
+        assert peek(payload)[0]["alg"] == "RSA1_5"
+        with pytest.warns(UserWarning, match="RSA1_5"):
+            assert decrypt(payload, [ENC_KEY], allow_rsa1_5=True) == b"payload"
+
+    def test_rsa1_5_not_advertised_by_default(self):
+        features = self.provider.provider_features()
+        for typ in ["userinfo", "id_token", "request_object"]:
+            assert "RSA1_5" not in features["{}_encryption_alg_values_supported".format(typ)]
+            assert "RSA-OAEP" in features["{}_encryption_alg_values_supported".format(typ)]
+
+    def test_rsa1_5_advertised_when_enabled(self, session_db_factory):
+        provider = Provider(
+            SERVER_INFO["issuer"],
+            session_db_factory(SERVER_INFO["issuer"]),
+            {},
+            None,
+            None,
+            None,
+            None,
+            None,
+            settings=OicProviderSettings(allow_rsa1_5=True),
+        )
+        features = provider.provider_features()
+        for typ in ["userinfo", "id_token", "request_object"]:
+            assert "RSA1_5" in features["{}_encryption_alg_values_supported".format(typ)]
+
+    def test_registration_adds_client_secret_key(self):
+        req = RegistrationRequest(redirect_uris=["http://example.com/authz"], response_types=["code"])
+        resp = self.provider.registration_endpoint(request=req.to_json())
+        regresp = RegistrationResponse().deserialize(resp.message, "json")
+
+        keys = self.provider.keyjar.keys(regresp["client_id"])
+        expected = key_from_secret(regresp["client_secret"].encode()).to_dict(private=True)
+        assert [key.to_dict(private=True) for key in keys] == [expected]
+
+    def _none_request_object_query(self) -> str:
+        areq = AuthorizationRequest(
+            scope=["openid"],
+            state="state0",
+            redirect_uri="http://localhost:8087/authz",
+            response_type=["code"],
+            client_id="number5",
+        )
+        with pytest.warns(UserWarning, match='"none"'):
+            areq["request"] = make_openid_request(areq, request_object_signing_alg="none")
+        return areq.to_urlencoded()
+
+    def test_auth_init_none_request_object_registered(self):
+        cdb = copy.deepcopy(CDB)
+        cdb["number5"]["request_object_signing_alg"] = "none"
+        self.provider.cdb = cdb
+        info = self.provider.auth_init(self._none_request_object_query())
+        assert not isinstance(info, Response)
+        assert info["areq"].jws_header["alg"] == "none"
+
+    def test_auth_init_none_request_object_not_registered(self):
+        resp = self.provider.auth_init(self._none_request_object_query())
+        assert isinstance(resp, Response)
+        assert json.loads(resp.message)["error"] == "invalid_request_object"
 
     def test_get_by(self):
         _sdb = self.provider.sdb
@@ -2682,7 +2978,7 @@ class TestProvider:
             AUTHZ,
             verify_client,
             SYMKEY,
-            keyjar=KEYJAR,
+            keyjar=_keyjar(),
             jwks_uri=jwks_uri,
             baseurl=SERVER_INFO["issuer"],
         )

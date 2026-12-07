@@ -5,24 +5,17 @@ import time
 from datetime import datetime as dt
 from datetime import timedelta
 from typing import Any
-from unittest import TestCase
-from unittest.mock import sentinel
 
 import pytest
 import responses
 from freezegun import freeze_time
-from jwkest.jws import JWS
 
-from oic.oauth2.message import MissingSigningKey
-from oic.oic import AuthorizationResponse
-from oic.oic.provider import Provider
 from oic.utils.keyio import (
     JWKSError,
     KeyBundle,
     KeyJar,
     RSAKey,
     build_keyjar,
-    check_key_availability,
     dump_jwks,
     key_export,
     keybundle_from_local_file,
@@ -368,33 +361,6 @@ class TestKeyJar:
             )
             assert ks["https://connect-op.heroku.com"][0].keys()
 
-    @freeze_time("2015-12-31")
-    def test_issuer_mismatch(self):
-        ISSUER = "https://login.microsoftonline.com/b4ea3de6-839e-4ad1-ae78-c78e5c0cdc06/v2.0/"
-        kb = KeyBundle(JWK2["keys"])
-        kj = KeyJar()
-        kj.issuer_keys[ISSUER] = [kb]
-        kj.issuer_keys[""] = []
-
-        authz_resp = AuthorizationResponse().from_urlencoded(
-            "id_token=eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIsIng1dCI6Ik1uQ19WWmNBVGZNNXBPWWlKSE1iYTlnb0VLWSIsImtpZCI6Ik1u"
-            "Q19WWmNBVGZNNXBPWWlKSE1iYTlnb0VLWSJ9.eyJhdWQiOiIwMTZlZDBlNC1mYzUyLTRlYjgtOWVhYy1lODg1MmM4MjEwNTUiLCJpc3Mi"
-            "OiJodHRwczovL2xvZ2luLm1pY3Jvc29mdG9ubGluZS5jb20vYjRlYTNkZTYtODM5ZS00YWQxLWFlNzgtYzc4ZTVjMGNkYzA2L3YyLjAvI"
-            "iwiaWF0IjoxNDM5OTIzNDY5LCJuYmYiOjE0Mzk5MjM0NjksImV4cCI6MTQzOTkyNzM2OSwidmVyIjoiMi4wIiwidGlkIjoiYjRlYTNkZT"
-            "YtODM5ZS00YWQxLWFlNzgtYzc4ZTVjMGNkYzA2Iiwib2lkIjoiNDJjMzliNWUtYmQwNS00YTlhLTlhNWUtMTY5ZDc2N2ZlZjJmIiwicHJ"
-            "lZmVycmVkX3VzZXJuYW1lIjoiaW50ZXJvcEBrYXV0aS5vbm1pY3Jvc29mdC5jb20iLCJzdWIiOiJFWGlaVldjakpsREN1LXZzOUxNb1V3"
-            "ZGRNNEJZZ2ZISzBJNk40dWpXZkRFIiwibmFtZSI6ImludGVyb3AiLCJub25jZSI6IlpkSHRxQWwzR3c4QiJ9.tH4FKM4H9YCHX2XF4V64"
-            "SsLaKh31c0oLpEVlFxFHw8jxL5HujUthZJDUMwngXZ2mPU_1G152ybKiRCV9DKaBh1rFSlZxTDBp0SV_YTwOkGYOt-sOzFUJyvVCjGmRh"
-            "vFkOF1kiT3IYjDoRh72U8pMchj1duWSytLczdOc4LJmg24ya5jwqApuyQu7gVqoDH1kEqBAuhBj3a7ZDwxIt-bTKZklsht0RutZjv4Ckg"
-            "8qJpzWnY7rIjSKFKfEpAAfk_LqWvTktvDMKTHXLxEPVZymoskE1LthtC8AYoNmtVPxgxf87yGCqYZBsuAnVChdnsItXP7tPeqUjC8Lm3J"
-            "jabV-5g&id_token_expires_in=3599&state=6o3FmQ0QZl1zifsE&session_state=d2c97e8a-497c-4ce1-bb10-5058501164eb"
-        )
-
-        try:
-            authz_resp.verify(keyjar=kj, skew=100000000)
-        except MissingSigningKey:
-            authz_resp.verify(keyjar=kj, sender=ISSUER, skew=100000000)
-
 
 def test_import_jwks():
     kj = KeyJar()
@@ -528,43 +494,3 @@ def test_load_jwks_wrong_argtype():
     kj = KeyJar()
     with pytest.raises(JWKSError):
         kj.import_jwks(JWKS_ERR_1, "")
-
-
-class TestCheckKeyAvailability(TestCase):
-    """Unittests for check_key_availability."""
-
-    def setUp(self):
-        self.server = Provider(
-            "example",
-            sentinel.session_db,
-            {},
-            None,
-            sentinel.userinfo,
-            sentinel.authz,
-            sentinel.client_authn,
-        )
-        self.jwt = JWS({"iss": "some_cid"}).sign_compact()
-
-    def test_none(self):
-        self.server.cdb["some_cid"] = {"client_secret": "top secret"}
-        check_key_availability(self.server, self.jwt)
-        self.assertTrue("some_cid" in self.server.keyjar)
-        # Two symmetric
-        self.assertEqual(len(self.server.keyjar["some_cid"]), 2)
-
-    def test_jwks(self):
-        self.server.cdb["some_cid"] = {"client_secret": "top secret", "jwks": JWK0}
-        check_key_availability(self.server, self.jwt)
-        self.assertTrue("some_cid" in self.server.keyjar)
-        # Two symmetric and one remote
-        self.assertEqual(len(self.server.keyjar["some_cid"]), 3)
-
-    def test_jwks_uri(self):
-        self.server.cdb["some_cid"] = {
-            "client_secret": "top secret",
-            "jwks_uri": "https://example.com/key",
-        }
-        check_key_availability(self.server, self.jwt)
-        self.assertTrue("some_cid" in self.server.keyjar)
-        # Two symmetric and one remote
-        self.assertEqual(len(self.server.keyjar["some_cid"]), 3)

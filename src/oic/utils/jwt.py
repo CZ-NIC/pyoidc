@@ -1,10 +1,8 @@
 import json
 import uuid
+from typing import Any
 
-from jwkest import jwe, jws
-from jwkest.jwe import JWE
-from jwkest.jws import NoSuitableSigningKeys
-
+from oic import jose
 from oic.oic.message import JasonWebToken
 from oic.utils.time_util import utc_time_sans_frac
 
@@ -21,7 +19,7 @@ class JWT:
         msgtype=JasonWebToken,
         encrypt=False,
         enc_enc="A128CBC-HS256",
-        enc_alg="RSA1_5",
+        enc_alg="RSA-OAEP",
     ):
         self.iss = iss
         self.lifetime = lifetime
@@ -32,37 +30,35 @@ class JWT:
         self.enc_alg = enc_alg
         self.enc_enc = enc_enc
 
-    def _encrypt(self, payload, cty="JWT"):
-        keys = self.keyjar.get_encrypt_key(owner="")
-        kwargs = {"alg": self.enc_alg, "enc": self.enc_enc}
-
-        if cty:
-            kwargs["cty"] = cty
-
-        # use the clients public key for encryption
-        _jwe = JWE(payload, **kwargs)
-        return _jwe.encrypt(keys, context="public")
+    def _encrypt(self, payload: str, cty="JWT") -> str:
+        key = jose.select_key(self.keyjar.keys(""), self.enc_alg, "encrypt")
+        if key is None:
+            raise jose.KeyNotFound("No encryption key for alg={}".format(self.enc_alg))
+        headers = {"cty": cty} if cty else None
+        return jose.encrypt(payload.encode(), key, self.enc_alg, self.enc_enc, headers)
 
     def pack_init(self):
         argv = {"iss": self.iss, "iat": utc_time_sans_frac()}
         argv["exp"] = argv["iat"] + self.lifetime
         return argv
 
-    def pack_key(self, owner="", kid=""):
-        keys = self.keyjar.get_signing_key(jws.alg2keytype(self.sign_alg), owner=owner, kid=kid)
-
-        if not keys:
-            raise NoSuitableSigningKeys("kid={}".format(kid))
-
-        return keys[0]  # Might be more then one if kid == ''
+    def pack_key(self, owner="", kid="") -> jose.Key:
+        keys = self.keyjar.keys(owner)
+        if kid:
+            keys = [key for key in keys if key.kid == kid]
+        key = jose.select_key(keys, self.sign_alg, "sign")
+        if key is None:
+            raise jose.KeyNotFound("kid={}".format(kid))
+        return key
 
     def pack(self, kid="", owner="", cls_instance=None, **kwargs):
         _args = self.pack_init()
+        _keys = []
         if self.sign_alg != "none":
             _key = self.pack_key(owner, kid)
-            _args["kid"] = _key.kid
-        else:
-            _key = None
+            if _key.kid:
+                _args["kid"] = _key.kid
+            _keys = [_key]
 
         try:
             _encrypt = kwargs["encrypt"]
@@ -87,45 +83,38 @@ class JWT:
 
             _jwt["jti"] = _jti
 
-        _jws = _jwt.to_jwt([_key], self.sign_alg)
+        _jws = _jwt.to_jwt(_keys, self.sign_alg, allow_none=self.sign_alg == "none")
         if _encrypt:
             return self._encrypt(_jws)
         else:
             return _jws
 
-    def _verify(self, rj, token):
-        _msg = json.loads(rj.jwt.part[1].decode("utf8"))
-        if _msg["iss"] == self.iss:
-            owner = ""
-        else:
-            owner = _msg["iss"]
-
-        keys = self.keyjar.get_verify_key(jws.alg2keytype(rj.jwt.headers["alg"]), owner=owner)
-        return rj.verify_compact(token, keys)
-
-    def _decrypt(self, rj, token):
-        keys = self.keyjar.get_verify_key(owner="")
-        msg = rj.decrypt(token, keys)
-        _rj = jws.factory(msg)
-        if not _rj:
-            raise KeyError
-        else:
-            return self._verify(_rj, msg)
+    def _verify(self, token: str, claims: dict[str, Any]) -> dict[str, Any]:
+        owner = "" if claims["iss"] == self.iss else claims["iss"]
+        return json.loads(jose.verify(token, self.keyjar.keys(owner, include_inactive=True)))
 
     def unpack(self, token):
         if not token:
             raise KeyError
 
-        _rj = jws.factory(token)
-        if _rj:
-            info = self._verify(_rj, token)
-        else:
-            _rj = jwe.factory(token)
-            if not _rj:
-                raise KeyError
-            info = self._decrypt(_rj, token)
+        claims = _claims(token)
+        if claims is None:
+            token = jose.decrypt(token, self.keyjar.keys("", include_inactive=True)).decode()
+            claims = _claims(token)
+            if claims is None:
+                raise KeyError("Not a signed JWT")
+
+        info = self._verify(token, claims)
 
         if self.message_type:
             return self.message_type(**info)
         else:
             return info
+
+
+def _claims(token: str) -> dict[str, Any] | None:
+    """Return the unverified claims of a JWS, or None for a JWE."""
+    try:
+        return jose.peek(token)[1]
+    except jose.JoseError as err:
+        raise KeyError(str(err)) from err

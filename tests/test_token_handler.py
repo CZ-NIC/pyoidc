@@ -1,6 +1,6 @@
 import pytest
 
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import KeyStore
 from oic.utils.token_handler import NotAllowed, TokenHandler
 
 
@@ -27,8 +27,6 @@ JWKS = {
             "-9fCEvKfqG571WK6EKpBcxaRrqSU0ekpBvgJx8o3MGlqXWj-Lw0co8N9_"
             "-fo1rYx_8g-wCRrm5zeA5pYJdwdhOBnmKOqw_GsXJEcYeUod1xkcfU",
             "e": "AQAB",
-            "ext": "true",
-            "key_ops": "sign",
             "kty": "RSA",
             "n": "wl0DPln-EFLqr_Ftn6A87wEQAUVbpZsUTN2OCEsJV0nhlvmX3GUzyZx5UXdlM3Dz68PfUWCgfx67Il6sURqWVCnjnU-"
             "_gr3GeDyzedj-lZejnBx-lEy_3j6B98SbcDfkJF6saXnPd7_kgilJT1_g-EVI9ifFB1cxZXHCd2WBeRABSCprAlCglF-YmnU"
@@ -45,16 +43,15 @@ JWKS = {
             "kid": "sign1",
         },
         {
-            "k": b"YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
+            "k": "YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
             "kty": "oct",
             "use": "sig",
         },
     ]
 }
 
-kb = KeyBundle(JWKS["keys"])
-KEYJAR = KeyJar()
-KEYJAR.issuer_keys[""] = [kb]
+KEYJAR = KeyStore()
+KEYJAR.add_jwks("", JWKS)
 
 
 class TestTokenHandler:

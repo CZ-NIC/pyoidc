@@ -3,8 +3,22 @@ from unittest import TestCase
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from jwkest.jwk import SYMKey
+import responses
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from freezegun import freeze_time
 
+from oic.jose import (
+    BadSignature,
+    Key,
+    KeyNotFound,
+    UnsupportedAlgorithm,
+    encrypt,
+    key_from_jwk,
+    key_from_pem,
+    key_from_secret,
+    sign,
+)
 from oic.oauth2.message import (
     OPTIONAL_LIST_OF_STRINGS,
     REQUIRED_LIST_OF_STRINGS,
@@ -32,36 +46,39 @@ from oic.oauth2.message import (
     WrongSigningAlgorithm,
     json_deserializer,
     json_serializer,
+    jwt_header,
     sp_sep_list_deserializer,
 )
-from oic.utils.keyio import build_keyjar
+from oic.utils.keystore import KeyStore, KeyStoreError
 
 __author__ = "rohe0002"
 
-keys = [
-    {"type": "RSA", "use": ["sig"]},
-    {"type": "RSA", "use": ["enc"]},
-    {"type": "EC", "crv": "P-256", "use": ["sig"]},
-    {"type": "EC", "crv": "P-256", "use": ["enc"]},
-]
 
-keym = [
-    {"type": "RSA", "use": ["sig"]},
-    {"type": "RSA", "use": ["sig"]},
-    {"type": "RSA", "use": ["sig"]},
-]
+def _key(native: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey, use: str) -> Key:
+    pem = native.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    key = key_from_pem(pem)
+    return key_from_jwk({**key.to_dict(private=True), "use": use, "kid": key.thumbprint()})
 
-KEYJAR = build_keyjar(keys)[1]
-IKEYJAR = build_keyjar(keys)[1]
-IKEYJAR.issuer_keys["issuer"] = IKEYJAR.issuer_keys[""]
-del IKEYJAR.issuer_keys[""]
 
-KEYJARS = {}
-for iss in ["A", "B", "C"]:
-    _kj = build_keyjar(keym)[1]
-    _kj.issuer_keys[iss] = _kj.issuer_keys[""]
-    del _kj.issuer_keys[""]
-    KEYJARS[iss] = _kj
+def _rsa(use: str = "sig") -> Key:
+    return _key(rsa.generate_private_key(public_exponent=65537, key_size=2048), use)
+
+
+def _ec(use: str = "sig") -> Key:
+    return _key(ec.generate_private_key(ec.SECP256R1()), use)
+
+
+def _store(issuer: str, keys: list[Key]) -> KeyStore:
+    store = KeyStore()
+    store.add_keys(issuer, keys)
+    return store
+
+
+KEYJAR = _store("", [_rsa("sig"), _rsa("enc"), _ec("sig"), _ec("enc")])
+IKEYJAR = _store("issuer", [_rsa("sig"), _rsa("enc"), _ec("sig"), _ec("enc")])
+KEYJARS = {iss: _store(iss, [_rsa(), _rsa(), _rsa()]) for iss in ["A", "B", "C"]}
 
 
 def url_compare(url1, url2):
@@ -196,7 +213,7 @@ class TestMessage:
             req_str_list=["spike", "lee"],
             opt_json='{"ford": "green"}',
         )
-        keys = [SYMKey(key="A1B2C3D4")]
+        keys = [key_from_secret(b"A1B2C3D4")]
         jws = item.to_jwt(keys, "HS256")
 
         jitem = DummyMessage().from_jwt(jws, key=keys)
@@ -215,16 +232,16 @@ class TestMessage:
 
     def test_from_jwt_rejects_alg_none_when_verify_true(self):
         item = DummyMessage(req_str="Fair", req_str_list=["spike", "lee"])
-        unsigned = item.to_jwt(algorithm="none")
+        unsigned = item.to_jwt(algorithm="none", allow_none=True)
 
-        with pytest.raises(WrongSigningAlgorithm):
-            DummyMessage().from_jwt(unsigned, key=[SYMKey(key="A1B2C3D4")], verify=True)
+        with pytest.raises(UnsupportedAlgorithm):
+            DummyMessage().from_jwt(unsigned, key=[key_from_secret(b"A1B2C3D4")], verify=True)
 
-        with pytest.raises(WrongSigningAlgorithm):
+        with pytest.raises(UnsupportedAlgorithm):
             DummyMessage().from_jwt(unsigned, verify=True, algs={})
 
-        # Explicitly opted-in alg=none via algs={"sign": "none"} still works
-        parsed_opt_in = DummyMessage().from_jwt(unsigned, verify=True, algs={"sign": "none"})
+        # Explicitly opted-in alg=none still works
+        parsed_opt_in = DummyMessage().from_jwt(unsigned, verify=True, allow_none=True)
         assert parsed_opt_in["req_str"] == "Fair"
 
         # verify=False still parses alg=none
@@ -845,23 +862,164 @@ class TestErrorResponse:
             err.to_urlencoded()
 
 
-@pytest.mark.parametrize("keytype,alg", [("RSA", "RS256"), ("EC", "ES256")])
-def test_to_jwt(keytype, alg):
+@pytest.mark.parametrize("alg", ["RS256", "ES256"])
+def test_to_jwt(alg):
     msg = Message(a="foo", b="bar", c="tjoho")
-    _jwt = msg.to_jwt(KEYJAR.get_signing_key(keytype, ""), alg)
-    msg1 = Message().from_jwt(_jwt, KEYJAR.get_signing_key(keytype, ""))
+    _jwt = msg.to_jwt(KEYJAR.keys(""), alg)
+    msg1 = Message().from_jwt(_jwt, KEYJAR.keys(""))
+    assert msg1 == msg
+    assert msg1.jws_header["alg"] == alg
+
+
+def test_to_jwt_no_suitable_key():
+    with pytest.raises(KeyNotFound):
+        Message(a="foo").to_jwt(KEYJARS["A"].keys("A"), "ES256")
+
+
+def test_from_jwt_wrong_alg():
+    _jwt = Message(a="foo").to_jwt(KEYJAR.keys(""), "ES256")
+    with pytest.raises(WrongSigningAlgorithm):
+        Message().from_jwt(_jwt, KEYJAR.keys(""), algs={"sign": "RS256"})
+
+
+def test_from_jwt_none():
+    _jwt = Message(a="foo").to_jwt(algorithm="none", allow_none=True)
+    with pytest.raises(UnsupportedAlgorithm):
+        Message().from_jwt(_jwt, keyjar=KEYJAR)
+    msg = Message().from_jwt(_jwt, keyjar=KEYJAR, allow_none=True)
+    assert msg["a"] == "foo"
+    assert msg.jws_header["alg"] == "none"
+
+
+def test_to_jwt_none_without_opt_in():
+    with pytest.raises(UnsupportedAlgorithm):
+        Message(a="foo").to_jwt(algorithm="none")
+
+
+def test_from_jwt_keyjar_issuer_keys():
+    key = _rsa()
+    _jwt = Message(iss="issuer", a="foo").to_jwt([key], "RS256")
+    keyjar = _store("issuer", [_public(key)])
+    assert Message().from_jwt(_jwt, keyjar=keyjar)["a"] == "foo"
+
+
+def _public(key: Key) -> Key:
+    return key_from_jwk(key.to_dict())
+
+
+JWKS_URI = "https://example.com/jwks"
+
+
+def test_from_jwt_unknown_kid_refetch():
+    old, new = _rsa(), _rsa()
+    keyjar = KeyStore()
+    keyjar.add_jwks_uri("issuer", JWKS_URI)
+    with freeze_time("2026-01-01") as frozen, responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [old.to_dict()]})
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [new.to_dict()]})
+        assert Message().from_jwt(Message(iss="issuer").to_jwt([old], "RS256"), keyjar=keyjar)["iss"] == "issuer"
+        frozen.tick(61)
+
+        # The issuer rotated its keys; the unknown kid refetches the JWKS once
+        msg = Message().from_jwt(Message(iss="issuer", a="b").to_jwt([new], "RS256"), keyjar=keyjar)
+        assert msg["a"] == "b"
+        assert len(rsps.calls) == 2
+
+
+def test_from_jwt_unknown_kid_after_refetch():
+    keyjar = KeyStore()
+    keyjar.add_jwks_uri("issuer", JWKS_URI)
+    token = Message(iss="issuer").to_jwt([_rsa()], "RS256")
+    with freeze_time("2026-01-01") as frozen, responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [_rsa().to_dict()]})
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [_rsa().to_dict()]})
+        with pytest.raises(KeyNotFound):
+            Message().from_jwt(token, keyjar=keyjar)
+        frozen.tick(61)
+        with pytest.raises(KeyNotFound):
+            Message().from_jwt(token, keyjar=keyjar)
+        assert len(rsps.calls) == 2
+
+
+def _kidless(key: Key) -> Key:
+    return key_from_jwk({k: v for k, v in key.to_dict(private=True).items() if k != "kid"})
+
+
+def test_from_jwt_bad_signature_kidless_refetch():
+    old, new = _kidless(_rsa()), _kidless(_rsa())
+    keyjar = KeyStore()
+    keyjar.add_jwks_uri("issuer", JWKS_URI)
+    with freeze_time("2026-01-01") as frozen, responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [old.to_dict()]})
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [new.to_dict()]})
+        assert Message().from_jwt(Message(iss="issuer").to_jwt([old], "RS256"), keyjar=keyjar)["iss"] == "issuer"
+        frozen.tick(61)
+
+        # The issuer rotated its keys; the failed signature refetches the JWKS once
+        msg = Message().from_jwt(Message(iss="issuer", a="b").to_jwt([new], "RS256"), keyjar=keyjar)
+        assert msg["a"] == "b"
+        assert len(rsps.calls) == 2
+
+        # A second bad token within the refetch interval makes no request
+        with pytest.raises(BadSignature):
+            Message().from_jwt(Message(iss="issuer").to_jwt([_kidless(_rsa())], "RS256"), keyjar=keyjar)
+        assert len(rsps.calls) == 2
+
+
+def test_from_jwt_bad_signature_refetch_fails(caplog):
+    old = _kidless(_rsa())
+    keyjar = KeyStore()
+    keyjar.add_jwks_uri("issuer", JWKS_URI)
+    with freeze_time("2026-01-01") as frozen, responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [old.to_dict()]})
+        rsps.add(responses.GET, JWKS_URI, status=500)
+        assert Message().from_jwt(Message(iss="issuer").to_jwt([old], "RS256"), keyjar=keyjar)["iss"] == "issuer"
+        frozen.tick(61)
+
+        # The refetch after the failed signature fails too; that is logged and the signature error raised
+        with pytest.raises(BadSignature):
+            Message().from_jwt(Message(iss="issuer").to_jwt([_kidless(_rsa())], "RS256"), keyjar=keyjar)
+        assert len(rsps.calls) == 2
+    assert "HTTP status 500" in caplog.text
+
+
+def test_from_jwt_encrypted_with_keys():
+    signed = Message(a="foo").to_jwt(KEYJAR.keys(""), "RS256")
+    token = encrypt(signed.encode(), KEYJAR.keys("")[1], "RSA-OAEP", "A128CBC-HS256")
+    msg = Message().from_jwt(token, key=KEYJAR.keys(""))
+    assert msg["a"] == "foo"
+    assert msg.jwe_header["alg"] == "RSA-OAEP"
+    assert jwt_header(token)["enc"] == "A128CBC-HS256"
+
+
+def test_to_jwe_no_suitable_key():
+    with pytest.raises(KeyNotFound):
+        Message(a="foo").to_jwe(KEYJARS["A"].keys("A"), alg="ECDH-ES", enc="A128GCM")
+
+
+def test_from_jwt_jku_not_https():
+    key = _rsa()
+    token = sign(json.dumps({"iss": "issuer"}).encode(), key, "RS256", headers={"jku": "http://example.com/jwks"})
+    with pytest.raises(KeyStoreError):
+        Message().from_jwt(token, keyjar=KeyStore(), trusting=True)
+
+
+@pytest.mark.parametrize("alg,enc", [("RSA-OAEP", "A128CBC-HS256"), ("ECDH-ES", "A128GCM")])
+def test_to_jwe(alg, enc):
+    msg = Message(a="foo", b="bar", c="tjoho")
+    _jwe = msg.to_jwe(KEYJAR.keys(""), alg=alg, enc=enc)
+    msg1 = Message().from_jwe(_jwe, KEYJAR.keys(""))
     assert msg1 == msg
 
 
-@pytest.mark.parametrize(
-    "keytype,alg,enc",
-    [("RSA", "RSA1_5", "A128CBC-HS256"), ("EC", "ECDH-ES", "A128GCM")],
-)
-def test_to_jwe(keytype, alg, enc):
-    msg = Message(a="foo", b="bar", c="tjoho")
-    _jwe = msg.to_jwe(KEYJAR.get_encrypt_key(keytype, ""), alg=alg, enc=enc)
-    msg1 = Message().from_jwe(_jwe, KEYJAR.get_encrypt_key(keytype, ""))
-    assert msg1 == msg
+def test_to_jwe_rsa1_5():
+    msg = Message(a="foo")
+    with pytest.raises(UnsupportedAlgorithm):
+        msg.to_jwe(KEYJAR.keys(""), alg="RSA1_5", enc="A128CBC-HS256")
+    _jwe = msg.to_jwe(KEYJAR.keys(""), alg="RSA1_5", enc="A128CBC-HS256", allow_rsa1_5=True)
+    with pytest.raises(UnsupportedAlgorithm):
+        Message().from_jwe(_jwe, KEYJAR.keys(""))
+    assert Message().from_jwe(_jwe, KEYJAR.keys(""), allow_rsa1_5=True) == msg
 
 
 def test_to_dict_with_message_obj():
@@ -881,28 +1039,31 @@ def test_to_dict_with_raw_types():
 def test_get_verify_keys_no_kid_multiple_keys():
     msg = Message()
     header = {"alg": "RS256"}
-    keys = []  # type: ignore
-    msg.get_verify_keys(KEYJARS["A"], keys, {"iss": "A"}, header, {})
-    assert keys == []
+    keys = msg.get_verify_keys(KEYJARS["A"], [], {"iss": "A"}, header)
+    assert len(keys) == 3
 
 
 def test_get_verify_keys_no_kid_single_key():
     msg = Message()
     header = {"alg": "RS256"}
-    keys = []  # type: ignore
-    msg.get_verify_keys(IKEYJAR, keys, {"iss": "issuer"}, header, {})
-    assert len(keys) == 1
+    keys = msg.get_verify_keys(IKEYJAR, [], {"iss": "issuer"}, header)
+    assert len(keys) == 4
+
+
+def test_get_verify_keys_unknown_issuer():
+    msg = Message()
+    header = {"alg": "RS256"}
+    assert msg.get_verify_keys(IKEYJAR, [], {"iss": "unknown"}, header) == []
 
 
 def test_get_verify_keys_no_kid_multiple_keys_no_kid_issuer():
     msg = Message()
     header = {"alg": "RS256"}
-    keys = []  # type: ignore
 
-    a_kids = [k.kid for k in KEYJARS["A"].get_verify_key(owner="A", key_type="RSA")]
+    a_kids = [k.kid for k in KEYJARS["A"].keys("A")]
     no_kid_issuer = {"A": a_kids}
 
-    msg.get_verify_keys(KEYJARS["A"], keys, {"iss": "A"}, header, {}, no_kid_issuer=no_kid_issuer)
+    keys = msg.get_verify_keys(KEYJARS["A"], [], {"iss": "A"}, header, no_kid_issuer=no_kid_issuer)
     assert len(keys) == 3
     assert {k.kid for k in keys} == set(a_kids)
 
@@ -910,24 +1071,22 @@ def test_get_verify_keys_no_kid_multiple_keys_no_kid_issuer():
 def test_get_verify_keys_no_kid_multiple_keys_no_kid_issuer_lim():
     msg = Message()
     header = {"alg": "RS256"}
-    keys = []  # type: ignore
 
-    a_kids = [k.kid for k in KEYJARS["A"].get_verify_key(owner="A", key_type="RSA")]
+    a_kids = [k.kid for k in KEYJARS["A"].keys("A")]
     # get rid of one kid
     a_kids = a_kids[:-1]
     no_kid_issuer = {"A": a_kids}
 
-    msg.get_verify_keys(KEYJARS["A"], keys, {"iss": "A"}, header, {}, no_kid_issuer=no_kid_issuer)
+    keys = msg.get_verify_keys(KEYJARS["A"], [], {"iss": "A"}, header, no_kid_issuer=no_kid_issuer)
     assert len(keys) == 2
     assert {k.kid for k in keys} == set(a_kids)
 
 
 def test_get_verify_keys_matching_kid():
     msg = Message()
-    a_kids = [k.kid for k in KEYJARS["A"].get_verify_key(owner="A", key_type="RSA")]
+    a_kids = [k.kid for k in KEYJARS["A"].keys("A")]
     header = {"alg": "RS256", "kid": a_kids[0]}
-    keys = []  # type: ignore
-    msg.get_verify_keys(KEYJARS["A"], keys, {"iss": "A"}, header, {})
+    keys = msg.get_verify_keys(KEYJARS["A"], [], {"iss": "A"}, header)
     assert len(keys) == 1
     assert keys[0].kid == a_kids[0]
 
@@ -935,9 +1094,15 @@ def test_get_verify_keys_matching_kid():
 def test_get_verify_keys_no_matching_kid():
     msg = Message()
     header = {"alg": "RS256", "kid": "aaaaaaa"}
-    keys = []  # type: ignore
-    msg.get_verify_keys(KEYJARS["A"], keys, {"iss": "A"}, header, {})
-    assert keys == []
+    assert msg.get_verify_keys(KEYJARS["A"], [], {"iss": "A"}, header) == []
+
+
+def test_get_verify_keys_keeps_initial_keys():
+    msg = Message()
+    key = _rsa()
+    keys = msg.get_verify_keys(KEYJARS["A"], [key], {"iss": "A"}, {"alg": "RS256"})
+    assert keys[0] is key
+    assert len(keys) == 4
 
 
 class TestMessageFactory(TestCase):

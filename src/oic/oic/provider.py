@@ -3,6 +3,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import socket
 import time
 import unicodedata
@@ -13,15 +14,13 @@ from fnmatch import fnmatchcase
 from functools import cmp_to_key
 from http.cookies import SimpleCookie
 from typing import Any
-from urllib.parse import ParseResult, parse_qs, unquote, urlencode, urljoin, urlparse
+from urllib.parse import ParseResult, parse_qs, unquote, urlencode, urljoin, urlparse, urlsplit
 
-from jwkest import Invalid, b64d, jwe, jws, safe_str_cmp
-from jwkest.jwe import JWE, JWEException, NotSupportedAlgorithm
-from jwkest.jwk import SYMKey
-from jwkest.jws import NoSuitableSigningKeys, alg2keytype
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from requests import RequestException
 
-from oic import rndstr
+from oic import jose, rndstr
 from oic.exception import FailedAuthentication, InvalidRequest, MessageException, NotForMe, ParameterError, UnSupported
 from oic.oauth2 import compact, error_response, redirect_authz_error
 from oic.oauth2.base import PBase
@@ -52,7 +51,7 @@ from oic.utils.http_util import (
     SeeOther,
 )
 from oic.utils.jwt import JWT
-from oic.utils.keyio import KEYS, KeyBundle, KeyJar, dump_jwks, key_export
+from oic.utils.keystore import KeyStore
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed, ExpiredToken, WrongClient, WrongTokenType, session_get
 from oic.utils.session_backend import AuthnEvent
@@ -193,6 +192,55 @@ def _parse_registered_uri(
             "setting".format(name, p.scheme)
         )
     return p
+
+
+def _proper_path(path: str) -> str:
+    """Clean up the path specification so it looks like "./" <path> "/"."""
+    if path.startswith("/"):
+        path = ".{}".format(path)
+    elif path.startswith(".") and not path.startswith("./"):
+        path = path.lstrip(".")
+        if path.startswith("/"):
+            path = ".{}".format(path)
+    elif not path.startswith("./"):
+        path = "./{}".format(path)
+
+    if not path.endswith("/"):
+        path += "/"
+
+    return path
+
+
+def _load_or_create_rsa_key(vault_path: str) -> jose.Key:
+    """Load the private RSA key `pyoidc` from `vault_path`; create and store it with its public key when missing."""
+    filename = os.path.join(vault_path, "pyoidc")
+    try:
+        with open(filename, "rb") as f:
+            return jose.key_from_pem(f.read())
+    except FileNotFoundError:
+        pass
+
+    native = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = native.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+    )
+    os.makedirs(vault_path, exist_ok=True)
+    with os.fdopen(os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(pem)
+    with open("{}.pub".format(filename), "wb") as f:
+        f.write(
+            native.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+        )
+    return jose.key_from_pem(pem)
+
+
+def _same_kind(key: jose.Key, other: jose.Key) -> bool:
+    """Return whether `key` has the type and usage of `other`, and for EC keys also its curve."""
+    if key.kty != other.kty or key.use != other.use:
+        return False
+    return key.kty != "EC" or key.to_dict().get("crv") == other.to_dict().get("crv")
 
 
 class InvalidRedirectURIError(Exception):
@@ -396,7 +444,7 @@ class Provider(AProvider):
         # Should be a OIC Server not an OAuth2 server
         self.server = Server(keyjar=keyjar, message_factory=message_factory, settings=self.settings)
         # Same keyjar
-        self.keyjar: KeyJar = self.server.keyjar
+        self.keyjar: KeyStore = self.server.keyjar
 
         self.endp.extend([UserinfoEndpoint, RegistrationEndpoint, EndSessionEndpoint])
 
@@ -511,7 +559,7 @@ class Provider(AProvider):
             alg = self.jwx_def["signing_alg"]["id_token"]
 
         if alg:
-            logger.debug("Signing alg: %s [%s]", alg, alg2keytype(alg))
+            logger.debug("Signing alg: %s", alg)
         else:
             alg = "none"
 
@@ -540,26 +588,24 @@ class Provider(AProvider):
             # My signing key if its RS*, can use client secret if HS*
             if alg.startswith("HS"):
                 logger.debug("client_id: %s", session["client_id"])
-                ckey = _keyjar.get_signing_key(alg2keytype(alg), session["client_id"])
-                if not ckey:  # create a new key
+                ckey = _keyjar.keys(session["client_id"])
+                if jose.select_key(ckey, alg, "sign") is None:  # create a new key
                     _secret = self.cdb[session["client_id"]]["client_secret"]
-                    ckey = [SYMKey(key=_secret)]
+                    ckey = [jose.key_from_secret(_secret.encode())]
             else:
-                if "" in self.keyjar:
-                    ckey = _keyjar.get_signing_key(alg2keytype(alg), "", alg=alg)
-                else:
-                    ckey = None
+                ckey = _keyjar.keys("")
 
-        _signed_jwt = _idt.to_jwt(key=ckey, algorithm=alg)
+        _signed_jwt = _idt.to_jwt(key=ckey, algorithm=alg, allow_none=alg == "none")
 
         return _signed_jwt
 
     def _parse_openid_request(self, request, **kwargs):
+        kwargs.setdefault("allow_rsa1_5", self.settings.allow_rsa1_5)
         return OpenIDRequest().from_jwt(request, keyjar=self.keyjar, **kwargs)
 
     def _parse_id_token(self, id_token, redirect_uri):
         try:
-            return IdToken().from_jwt(id_token, keyjar=self.keyjar)
+            return IdToken().from_jwt(id_token, keyjar=self.keyjar, allow_rsa1_5=self.settings.allow_rsa1_5)
         except Exception as err:
             logger.error("Faulty id_token: %s", id_token)
             logger.error("Exception: %s", (err.__class__.__name__,))
@@ -615,7 +661,7 @@ class Provider(AProvider):
                 aud = _req["id_token_hint"]["aud"]
             except (KeyError, TypeError):
                 # A signed jwt, should verify signature if I can
-                jso = json.loads(b64d(str(_req["id_token_hint"].split(".")[1])))
+                jso = jose.peek(str(_req["id_token_hint"]))[1] or {}
                 req_user = jso["sub"]
                 aud = jso["aud"]
 
@@ -730,9 +776,18 @@ class Provider(AProvider):
     def auth_init(self, request):
         """Overriden since the filter_request can throw an InvalidRequest."""
         try:
-            return super().auth_init(request)
+            info = super().auth_init(request)
         except InvalidRequest as err:
             return error_response("invalid_request", "{}".format(err))
+        if isinstance(info, Response):
+            return info
+
+        # An unsigned request object is accepted only from a client registered for it
+        areq = info["areq"]
+        if (areq.jws_header or {}).get("alg") == "none":
+            if self.cdb[str(areq["client_id"])].get("request_object_signing_alg") != "none":
+                return error_response("invalid_request_object", "Unsigned request object is not allowed")
+        return info
 
     def authorization_endpoint(self, request="", cookie=None, **kwargs):
         """Authorize the client.
@@ -748,7 +803,7 @@ class Provider(AProvider):
 
         _cid = areq["client_id"]
         cinfo = self.cdb[str(_cid)]
-        if _cid not in self.keyjar.issuer_keys:
+        if _cid not in self.keyjar:
             self.recuperate_keys(_cid, cinfo)
 
         req_user = self.required_user(areq)
@@ -830,16 +885,13 @@ class Provider(AProvider):
         msg = "Lost keys for %s trying to recuperate!"
         logger.warning(msg, cid)
 
-        self.keyjar.issuer_keys[cid] = []
         # Add client secret as a symmetric key
-        self.keyjar.add_symmetric(cid, client_info["client_secret"], usage=["enc", "sig"])
+        self.keyjar.add_secret(cid, client_info["client_secret"].encode())
         # Try to renew from jwks or jwks_uri
-        if client_info.get("jwks_uri") is not None:
-            self.keyjar.add(cid, client_info["jwks_uri"])
-        elif client_info.get("jwks") is not None:
-            self.keyjar.import_jwks(client_info["jwks"], cid)
-        else:
+        if client_info.get("jwks_uri") is None and client_info.get("jwks") is None:
             logger.warning("No keys to recover.")
+        else:
+            self.keyjar.load_provider_keys(cid, client_info)
 
     def encrypt(self, payload, client_info, cid, val_type="id_token", cty=""):
         """Handle the encryption of a payload.
@@ -867,14 +919,12 @@ class Provider(AProvider):
         logger.debug("alg=%s, enc=%s, val_type=%s", alg, enc, val_type)
         if cid not in self.keyjar:
             self.recuperate_keys(cid, client_info)
-        keys = self.keyjar.get_encrypt_key(owner=cid)
-        kwargs = {"alg": alg, "enc": enc}
-        if cty:
-            kwargs["cty"] = cty
-
         # use the clients public key for encryption
-        _jwe = JWE(payload, **kwargs)
-        return _jwe.encrypt(keys, context="public")
+        key = jose.select_key(self.keyjar.keys(cid), alg, "encrypt")
+        if key is None:
+            raise jose.KeyNotFound("No encryption key for alg={}".format(alg))
+        headers = {"cty": cty} if cty else None
+        return jose.encrypt(payload.encode(), key, alg, enc, headers, allow_rsa1_5=self.settings.allow_rsa1_5)
 
     def sign_encrypt_id_token(self, sinfo, client_info, areq, code=None, access_token=None, user_info=None):
         """Sign and or encrypt a IDToken.
@@ -968,7 +1018,7 @@ class Provider(AProvider):
             userinfo = self.userinfo_in_id_token_claims(_info)
             try:
                 _idtoken = self.sign_encrypt_id_token(_info, client_info, areq, user_info=userinfo)
-            except (JWEException, NoSuitableSigningKeys) as err:
+            except jose.JoseError as err:
                 logger.warning("%s", err)
                 return error_response("invalid_request", descr="Could not sign/encrypt id_token")
 
@@ -1012,7 +1062,7 @@ class Provider(AProvider):
             userinfo = self.userinfo_in_id_token_claims(_info)
             try:
                 _idtoken = self.sign_encrypt_id_token(_info, client_info, areq, user_info=userinfo)
-            except (JWEException, NoSuitableSigningKeys) as err:
+            except jose.JoseError as err:
                 logger.warning("%s", err)
                 return error_response("invalid_request", descr="Could not sign/encrypt id_token")
 
@@ -1106,17 +1156,17 @@ class Provider(AProvider):
             algo = self.jwx_def["signing_alg"]["userinfo"]
 
         if algo == "none":
-            key: list[KEYS] = []
+            key: list[jose.Key] = []
         else:
             if algo.startswith("HS"):
-                key = self.keyjar.get_signing_key(alg2keytype(algo), client_info["client_id"], alg=algo)
+                key = self.keyjar.keys(client_info["client_id"])
             else:
                 # Use my key for signing
-                key = self.keyjar.get_signing_key(alg2keytype(algo), "", alg=algo)
-            if not key:
+                key = self.keyjar.keys("")
+            if jose.select_key(key, algo, "sign") is None:
                 return error_response("invalid_request", descr="Missing signing key")
 
-        jinfo = userinfo.to_jwt(key, algo)
+        jinfo = userinfo.to_jwt(key, algo, allow_none=algo == "none")
         if "userinfo_encrypted_response_alg" in client_info:
             # encrypt with clients public key
             jinfo = self.encrypt(jinfo, client_info, session["client_id"], "userinfo", "JWT")
@@ -1190,6 +1240,8 @@ class Provider(AProvider):
             if "userinfo_signed_response_alg" in _cinfo:
                 # Will also encrypt if defined in cinfo
                 jinfo = self.signed_userinfo(_cinfo, info, session)
+                if isinstance(jinfo, Response):
+                    return jinfo
                 content_type = "application/jwt"
             elif "userinfo_encrypted_response_alg" in _cinfo:
                 jinfo = info.to_json()
@@ -1198,12 +1250,12 @@ class Provider(AProvider):
             else:
                 jinfo = info.to_json()
                 content_type = "application/json"
-        except NotSupportedAlgorithm as err:
+        except jose.UnsupportedAlgorithm as err:
             return error_response(
                 "invalid_request",
-                descr="Not supported algorithm: {}".format(err.args[0]),
+                descr="Not supported algorithm: {}".format(err),
             )
-        except JWEException:
+        except jose.JoseError:
             return error_response("invalid_request", descr="Could not encrypt")
 
         return Response(jinfo, content=content_type)
@@ -1321,26 +1373,19 @@ class Provider(AProvider):
         # Do I have the necessary keys
         for item in ["id_token_signed_response_alg", "userinfo_signed_response_alg"]:
             if item in request:
-                if request[item] in self.capabilities[PREFERENCE2PROVIDER[item]]:
-                    ktyp = jws.alg2keytype(request[item])
-                    # do I have this ktyp and for EC type keys the curve
-                    if ktyp not in ["none", "oct"]:
-                        _k = self.keyjar.get_signing_key(ktyp, alg=request[item])
-                        if not _k:
+                _alg = request[item]
+                if _alg in self.capabilities[PREFERENCE2PROVIDER[item]]:
+                    # do I have a key for this alg, symmetric keys come from the client secret
+                    if _alg != "none" and not _alg.startswith("HS"):
+                        if jose.select_key(self.keyjar.keys(""), _alg, "sign") is None:
                             del _cinfo[item]
 
         try:
-            self.keyjar.load_keys(request, client_id)
-            try:
-                n_keys = len(self.keyjar[client_id])
-                msg = "found {} keys for client_id={}"
-                logger.debug(msg.format(n_keys, client_id))
-            except KeyError:
-                pass
+            self.keyjar.load_provider_keys(client_id, request)
         except Exception as err:
             logger.error("Failed to load client keys: %s", sanitize(request.to_dict()))
             logger.error("%s", err)
-            logger.debug("Verify SSL: %s", self.keyjar.verify_ssl)
+            logger.debug("Verify SSL: %s", self.keyjar.fetcher.verify_ssl)
             # The exception text (e.g. from fetching jwks_uri) stays in the log
             error = ClientRegistrationErrorResponse(
                 error="invalid_configuration_parameter", error_description="Could not load the client keys"
@@ -1549,7 +1594,7 @@ class Provider(AProvider):
 
         # Add the client_secret as a symmetric key to the keyjar
         if client_secret:
-            self.keyjar.add_symmetric(client_id, str(client_secret))
+            self.keyjar.add_secret(client_id, str(client_secret).encode())
 
         self.cdb[client_id] = _cinfo
 
@@ -1603,7 +1648,7 @@ class Provider(AProvider):
         if cdb_entry is None:
             return self.invalid_token_response()
         reg_token = cdb_entry.get("registration_access_token", "")
-        if not safe_str_cmp(reg_token, token):
+        if not hmac.compare_digest(reg_token.encode(), token.encode()):
             return self.invalid_token_response()
 
         logger.debug("Client '%s' reads client info", client_id)
@@ -1672,20 +1717,19 @@ class Provider(AProvider):
         _provider_info["claims_supported"] = list(set(_claims))
 
         # Sort order RS, ES, HS, PS
-        sign_algs = list(jws.SIGNER_ALGS.keys())
-        sign_algs = sorted(sign_algs, key=cmp_to_key(sort_sign_alg))
+        sign_algs = sorted([*jose.ALLOWED_SIGNING_ALGS, "none"], key=cmp_to_key(sort_sign_alg))
 
         # Add signing alg values
         for typ in ["userinfo", "id_token", "request_object"]:
             _provider_info["{}_signing_alg_values_supported".format(typ)] = sign_algs
 
         # Add encryption alg values
-        algs = jwe.SUPPORTED["alg"]
+        algs = [*jose.ALLOWED_ENCRYPTION_ALGS, *(["RSA1_5"] if self.settings.allow_rsa1_5 else [])]
         for typ in ["userinfo", "id_token", "request_object"]:
             _provider_info["{}_encryption_alg_values_supported".format(typ)] = algs
 
         # Add encryption enc values
-        encs = jwe.SUPPORTED["enc"]
+        encs = list(jose.ALLOWED_ENCRYPTION_ENCS)
         for typ in ["userinfo", "id_token", "request_object"]:
             _provider_info["{}_encryption_enc_values_supported".format(typ)] = encs
 
@@ -1812,7 +1856,7 @@ class Provider(AProvider):
                 # or 'code id_token'
                 try:
                     id_token = self.sign_encrypt_id_token(_sinfo, client_info, areq, user_info=user_info, **hargs)
-                except (JWEException, NoSuitableSigningKeys) as err:
+                except jose.JoseError as err:
                     logger.warning("%s", err)
                     return error_response("invalid_request", descr="Could not sign/encrypt id_token")
 
@@ -1834,15 +1878,27 @@ class Provider(AProvider):
         :param enc: Key for encryption
         :return: A URL the RP can use to download the key.
         """
-        self.jwks_uri = key_export(
-            self.baseurl,
-            local_path,
-            vault,
-            self.keyjar,
-            fqdn=self.hostname,
-            sig=sig,
-            enc=enc,
-        )
+        part = urlsplit(self.baseurl)
+        local_path = _proper_path("{}/{}".format(part.path.removesuffix("/"), local_path))
+        os.makedirs(local_path, exist_ok=True)
+
+        uses = [use for use, spec in (("sig", sig), ("enc", enc)) if spec is not None and spec["alg"].upper() == "RSA"]
+        if uses:
+            rsa_key = _load_or_create_rsa_key(_proper_path(vault))
+            jwk = rsa_key.to_dict(private=True)
+            self.keyjar.add_keys(
+                "",
+                [
+                    jose.key_from_jwk({**jwk, "use": use, "kid": "{}-{}".format(rsa_key.thumbprint(), use)})
+                    for use in uses
+                ],
+            )
+
+        export_filename = os.path.join(local_path, "jwks")
+        with open(export_filename, "w") as f:
+            f.write(json.dumps(self.keyjar.export_jwks("")))
+
+        self.jwks_uri = "{}://{}{}".format(part.scheme, part.netloc, export_filename[1:])
 
     def endsession_endpoint(self, request="", **kwargs):
         """Endpoint for EndSession.
@@ -1861,44 +1917,33 @@ class Provider(AProvider):
         :param jwks: A JWKS
         :param kid_template: Key ID template
         """
-        kb = KeyBundle()
-        kb.do_keys(jwks["keys"])
+        new_keys = [
+            key if key.kid else jose.key_from_jwk({**key.to_dict(private=True), "kid": key.thumbprint()})
+            for key in jose.keys_from_jwks(jwks)
+        ]
 
-        for k in kb.keys():
-            if not k.kid:
-                k.add_kid()
-            self.kid[k.use][k.kty] = k.kid
+        for k in new_keys:
+            if k.use in self.kid and k.kid:
+                self.kid[k.use][k.kty] = k.kid
 
-            # find the old key for this key type and usage and mark that
-            # as inactive
-            for _kb in self.keyjar.issuer_keys[""]:
-                for key in _kb.keys():
-                    if key.kty == k.kty and key.use == k.use:
-                        if k.kty == "EC":
-                            if key.crv == k.crv:
-                                key.inactive_since = time.time()
-                        else:
-                            key.inactive_since = time.time()
+            # find the old keys for this key type, usage and curve and mark them as inactive
+            for key in self.keyjar.keys(""):
+                if _same_kind(key, k):
+                    self.keyjar.deactivate("", key)
 
-        self.keyjar.add_kb("", kb)
+        self.keyjar.add_keys("", new_keys)
 
         if self.jwks_name:
             # print to the jwks file
-            dump_jwks(self.keyjar[""], self.jwks_name)
+            with open(self.jwks_name, "w") as f:
+                f.write(json.dumps(self.keyjar.export_jwks("")))
 
     def remove_inactive_keys(self, more_then: int = 3600):
         """Remove all keys that has been inactive 'more_then' seconds.
 
         :param more_then: An integer (default = 3600 seconds == 1 hour)
         """
-        now = time.time()
-        for kb in self.keyjar.issuer_keys[""]:
-            for key in kb.keys():
-                if key.inactive_since:
-                    if now - key.inactive_since > more_then:
-                        kb.remove(key)
-            if len(kb) == 0:
-                self.keyjar.issuer_keys[""].remove(kb)
+        self.keyjar.remove_inactive("", more_then)
 
     def get_by_sub_and_(self, sub: str, key: str, val: Any) -> str | None:
         """Get a session ID based on subject ID and an attribute value pair.
@@ -2148,8 +2193,10 @@ class Provider(AProvider):
 
         if "id_token_hint" in esr:
             try:
-                id_token_hint = IdToken().from_jwt(esr["id_token_hint"], keyjar=self.keyjar, verify=True)
-            except (Invalid, MessageException, MissingSigningKey) as err:
+                id_token_hint = IdToken().from_jwt(
+                    esr["id_token_hint"], keyjar=self.keyjar, verify=True, allow_rsa1_5=self.settings.allow_rsa1_5
+                )
+            except (jose.JoseError, MessageException, MissingSigningKey) as err:
                 logger.warning("Verification error on id_token_hint: %s", err)
                 return error_response("invalid_request", "Bad Id Token hint")
             far_away = 86400 * 30  # 30 days

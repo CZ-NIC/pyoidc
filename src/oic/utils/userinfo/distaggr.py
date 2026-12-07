@@ -19,13 +19,11 @@ class DistributedAggregatedUserInfo(UserInfo):
         self.oidcsrv = oidcsrv
         self.claims_clients = self.init_claims_clients(client_info)
 
-        for _, cc in self.claims_clients.items():
-            oidcsrv.keyjar.update(cc.keyjar)
-
     def dynamic_init_claims_client(self, issuer, req_args):
         cc = ClaimsClient()
         # dynamic provider info discovery
         cc.provider_config(issuer)
+        self.oidcsrv.keyjar.load_provider_keys(cc.issuer, cc.provider_info)
         resp = cc.do_registration_request(request_args=req_args)
         cc.client_id = resp.client_id
         cc.client_secret = resp.client_secret
@@ -43,7 +41,8 @@ class DistributedAggregatedUserInfo(UserInfo):
                 cc = ClaimsClient(client_id=specs["client_id"])
                 cc.client_secret = specs["client_secret"]
                 try:
-                    cc.keyjar.add(specs["client_id"], specs["jwks_uri"])
+                    cc.keyjar.add_jwks_uri(specs["client_id"], specs["jwks_uri"])
+                    self.oidcsrv.keyjar.add_jwks_uri(specs["client_id"], specs["jwks_uri"])
                 except KeyError:
                     pass
                 cc.userclaims_endpoint = specs["userclaims_endpoint"]  # type: ignore[attr-defined]

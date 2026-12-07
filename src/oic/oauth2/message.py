@@ -3,20 +3,16 @@ import json
 import logging
 import warnings
 from collections import namedtuple
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 from json import JSONDecodeError
 from typing import Any
 from urllib.parse import parse_qs, urlencode
 
-from jwkest import as_unicode, b64d, jwe, jws
-from jwkest.jwe import JWE
-from jwkest.jwk import keyitems2keyreps
-from jwkest.jws import JWS, NoSuitableSigningKeys, alg2keytype
-from jwkest.jwt import JWT
-
+from oic import jose
 from oic.exception import MessageException, PyoidcError
+from oic.jose import Key
 from oic.oauth2.exception import VerificationError
-from oic.utils.keyio import key_summary, update_keyjar
+from oic.utils.keystore import KeyStore, KeyStoreError
 from oic.utils.sanitize import sanitize
 
 logger = logging.getLogger(__name__)
@@ -122,7 +118,34 @@ def swap_dict(dic):
 
 
 def jwt_header(txt):
-    return json.loads(b64d(str(txt.split(".")[0])))
+    return jose.peek(txt)[0]
+
+
+def _peek(txt: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return the header and claims of a JWS or JWE, or (None, None) for anything else."""
+    try:
+        return jose.peek(txt)
+    except jose.JoseError:
+        return None, None
+
+
+def _key_issuers(jso: dict[str, Any], *extra: str | None) -> list[str]:
+    """Return the issuers whose keys may verify a JWT with claims `jso`, without duplicates."""
+    aud = jso.get("aud", [])
+    candidates = [*extra, jso.get("iss"), *([aud] if isinstance(aud, str) else aud), jso.get("client_id")]
+    return [issuer for issuer in dict.fromkeys(candidates) if isinstance(issuer, str)]
+
+
+def _issuer_keys(keyjar: KeyStore, issuer: str, kid: str | None, allowed_kids: list[str] | None) -> list[Key]:
+    """Return verification keys of `issuer`; a kid-less JWT is limited to `allowed_kids` when given."""
+    if issuer not in keyjar:
+        logger.debug('Issuer "%s" not in keyjar', issuer)
+        return []
+    if kid:
+        _key = keyjar.key_by_kid(issuer, kid)
+        return [] if _key is None else [_key]
+    keys = keyjar.keys(issuer, include_inactive=True)
+    return [k for k in keys if k.kid in allowed_kids] if allowed_kids else keys
 
 
 class Message(MutableMapping):
@@ -439,212 +462,142 @@ class Message(MutableMapping):
             raise DecodeError("Cannot unpack, not a valid message.")
         return self.from_dict(unpacked)
 
-    def to_jwt(self, key=None, algorithm="", lev=0):
+    def to_jwt(
+        self, key: Sequence[Key] | None = None, algorithm: str = "", lev: int = 0, allow_none: bool = False
+    ) -> str:
         """Create a signed JWT representation of the class instance.
 
-        :param key: The signing key
+        :param key: Candidate signing keys; the first one suitable for `algorithm` is used
         :param algorithm: The signature algorithm to use
+        :param allow_none: Permit an unsigned JWT with `algorithm` "none"
         :return: A signed JWT
         """
-        _jws = JWS(self.to_json(lev), alg=algorithm)
-        return _jws.sign_compact(key)
+        signing_key = None
+        if algorithm != "none":
+            signing_key = jose.select_key(key or [], algorithm, "sign")
+            if signing_key is None:
+                raise jose.KeyNotFound("No signing key for alg={}".format(algorithm))
+        return jose.sign(self.to_json(lev).encode(), signing_key, algorithm, allow_none=allow_none)
 
-    def _add_key(self, keyjar, issuer, key, key_type="", kid="", no_kid_issuer=None):
-        if issuer not in keyjar:
-            logger.error('Issuer "%s" not in keyjar', issuer)
-            return
+    def get_verify_keys(
+        self, keyjar: KeyStore, key: list[Key], jso: dict[str, Any], header: dict[str, Any], **kwargs
+    ) -> list[Key]:
+        """Get keys from a key store that can be used to verify a signed JWT.
 
-        logger.debug("Key set summary for %s: %s", issuer, key_summary(keyjar, issuer))
-
-        if kid:
-            _key = keyjar.get_key_by_kid(kid, issuer)
-            if _key and _key not in key:
-                key.append(_key)
-                return
-        else:
-            try:
-                kl = keyjar.get_verify_key(owner=issuer, key_type=key_type)
-            except KeyError:
-                pass
-            else:
-                if len(kl) == 1:
-                    if kl[0] not in key:
-                        key.append(kl[0])
-                elif no_kid_issuer:
-                    try:
-                        allowed_kids = no_kid_issuer[issuer]
-                    except KeyError:
-                        return
-                    else:
-                        if allowed_kids:
-                            key.extend([k for k in kl if k.kid in allowed_kids])
-                        else:
-                            key.extend(kl)
-
-    def get_verify_keys(self, keyjar, key, jso, header, jwt, **kwargs):  # noqa: C901 # was 19
-        """Get keys from a keyjar that can be used to verify a signed JWT.
-
-        :param keyjar: A KeyJar instance
+        :param keyjar: A KeyStore instance
         :param key: List of keys to start with
         :param jso: The payload of the JWT, expected to be a dictionary.
         :param header: The header of the JWT
-        :param jwt: A jwkest.jwt.JWT instance
         :param kwargs: Other key word arguments
         :return: list of usable keys
         """
-        try:
-            _kid = header["kid"]
-        except KeyError:
-            _kid = ""
+        if "iss" in jso and "jku" in header and kwargs.get("trusting"):
+            keyjar.add_jwks_uri(jso["iss"], header["jku"])
 
-        try:
-            _iss = jso["iss"]
-        except KeyError:
-            pass
-        else:
-            # First extend the keyjar if allowed
-            if "jku" in header:
-                if not keyjar.find(header["jku"], _iss):
-                    # This is really questionable
-                    try:
-                        if kwargs["trusting"]:
-                            keyjar.add(jso["iss"], header["jku"])
-                    except KeyError:
-                        pass
+        keys = list(key)
+        no_kid_issuer = kwargs.get("no_kid_issuer", {})
+        for issuer in _key_issuers(jso, kwargs.get("opponent_id")):
+            for _key in _issuer_keys(keyjar, issuer, header.get("kid"), no_kid_issuer.get(issuer)):
+                if all(_key is not known for known in keys):
+                    keys.append(_key)
+        return keys
 
-            # If there is a kid and a key is found with that kid at the issuer
-            # then I'm done
-            if _kid:
-                jwt["kid"] = _kid
-                try:
-                    _key = keyjar.get_key_by_kid(_kid, _iss)
-                    if _key:
-                        key.append(_key)
-                        return key
-                except KeyError:
-                    pass
-
-        try:
-            nki = kwargs["no_kid_issuer"]
-        except KeyError:
-            nki = {}
-
-        try:
-            _key_type = alg2keytype(header["alg"])
-        except KeyError:
-            _key_type = ""
-
-        try:
-            self._add_key(keyjar, kwargs["opponent_id"], key, _key_type, _kid, nki)
-        except KeyError:
-            pass
-
-        for ent in ["iss", "aud", "client_id"]:
-            if ent not in jso:
-                continue
-            if ent == "aud":
-                # list or basestring
-                if isinstance(jso["aud"], str):
-                    _aud = [jso["aud"]]
-                else:
-                    _aud = jso["aud"]
-                for _e in _aud:
-                    self._add_key(keyjar, _e, key, _key_type, _kid, nki)
-            else:
-                self._add_key(keyjar, jso[ent], key, _key_type, _kid, nki)
-        return key
-
-    def from_jwt(self, txt, key=None, verify=True, keyjar=None, **kwargs):  # noqa: C901 # was 25
+    def from_jwt(
+        self,
+        txt: str,
+        key: list[Key] | None = None,
+        verify: bool = True,
+        keyjar: KeyStore | None = None,
+        allow_none: bool = False,
+        allow_rsa1_5: bool = False,
+        **kwargs,
+    ):
         """Verify a signed and/or encrypted JWT and then create a class instance from the content.
 
         :param txt: The JWT
         :param key: keys that might be used to decrypt and/or verify the
             signature of the JWT
         :param verify: Whether the signature should be verified or not
-        :param keyjar: A KeyJar that might contain the necessary key.
+        :param keyjar: A KeyStore that might contain the necessary key.
+        :param allow_none: Accept an unsigned JWT
+        :param allow_rsa1_5: Accept a JWT encrypted with RSA1_5
         :param kwargs: Extra key word arguments
         :return: A class instance
         """
-        _jw = jwe.factory(txt)
-        if _jw:
-            logger.debug("JWE headers: %s", _jw.jwt.headers)
-
-            if "algs" in kwargs and "encalg" in kwargs["algs"]:
-                if kwargs["algs"]["encalg"] != _jw["alg"]:
-                    raise WrongEncryptionAlgorithm("{} != {}".format(_jw["alg"], kwargs["algs"]["encalg"]))
-                if kwargs["algs"]["encenc"] != _jw["enc"]:
-                    raise WrongEncryptionAlgorithm("{} != {}".format(_jw["enc"], kwargs["algs"]["encenc"]))
-            if keyjar:
-                dkeys = keyjar.get_decrypt_key(owner="")
+        algs = kwargs.get("algs", {})
+        header, jso = _peek(txt)
+        encrypted = False
+        if header is not None and jso is None:
+            encrypted = True
+            logger.debug("JWE headers: %s", header)
+            if "encalg" in algs:
+                if algs["encalg"] != header["alg"]:
+                    raise WrongEncryptionAlgorithm("{} != {}".format(header["alg"], algs["encalg"]))
+                if algs["encenc"] != header.get("enc"):
+                    raise WrongEncryptionAlgorithm("{} != {}".format(header.get("enc"), algs["encenc"]))
+            if keyjar is not None:
+                dkeys = keyjar.keys("", include_inactive=True)
                 if "sender" in kwargs:
-                    dkeys.extend(keyjar.get_verify_key(owner=kwargs["sender"]))
-            elif key:
-                dkeys = key
+                    dkeys.extend(keyjar.keys(kwargs["sender"], include_inactive=True))
             else:
-                dkeys = []
+                dkeys = key or []
 
-            logger.debug("Decrypt class: %s", _jw.__class__)
-            _res = _jw.decrypt(txt, dkeys)
-            logger.debug("decrypted message:%s", _res)
-            if isinstance(_res, tuple):
-                txt = as_unicode(_res[0])
-            elif isinstance(_res, list) and len(_res) == 2:
-                txt = as_unicode(_res[0])
-            else:
-                txt = as_unicode(_res)
-            self.jwe_header = _jw.jwt.headers
+            txt = jose.decrypt(txt, dkeys, allow_rsa1_5=allow_rsa1_5).decode()
+            logger.debug("decrypted message:%s", txt)
+            self.jwe_header = header
+            header, jso = _peek(txt)
 
-        _jw = jws.factory(txt)
-        if _jw:
-            if "algs" in kwargs and "sign" in kwargs["algs"]:
-                _alg = _jw.jwt.headers["alg"]
-                if kwargs["algs"]["sign"] != _alg:
-                    raise WrongSigningAlgorithm("{} != {}".format(_alg, kwargs["algs"]["sign"]))
-            try:
-                _jwt = JWT().unpack(txt)
-                jso = _jwt.payload()
-                _header = _jwt.headers
-
-                if key is None and keyjar is not None:
-                    key = keyjar.get_verify_key(owner="")
-                elif key is None:
-                    key = []
-
-                if keyjar is not None and "sender" in kwargs:
-                    key.extend(keyjar.get_verify_key(owner=kwargs["sender"]))
-
-                logger.debug("Raw JSON: %s", sanitize(jso))
-                logger.debug("JWS header: %s", sanitize(_header))
-                if verify:
-                    if _header.get("alg") == "none":
-                        if (kwargs.get("algs") or {}).get("sign") != "none":
-                            raise WrongSigningAlgorithm("Algorithm 'none' is not allowed when verify=True")
-                    else:
-                        if keyjar:
-                            key = self.get_verify_keys(keyjar, key, jso, _header, _jw, **kwargs)
-
-                        if not key:
-                            raise MissingSigningKey("alg={}".format(_header.get("alg")))
-
-                        logger.debug("Found signing key.")
-                        try:
-                            _jw.verify_compact(txt, key)
-                        except NoSuitableSigningKeys:
-                            if keyjar:
-                                update_keyjar(keyjar)
-                                key = self.get_verify_keys(keyjar, key, jso, _header, _jw, **kwargs)
-                                _jw.verify_compact(txt, key)
-                            else:
-                                raise
-            except Exception:
-                raise
-            else:
-                self.jws_header = _jwt.headers
-        else:
+        if header is None or jso is None:
+            if verify and not encrypted:
+                raise DecodeError("Expected a signed or encrypted JWT")
             jso = json.loads(txt)
+        else:
+            if "sign" in algs and algs["sign"] != header["alg"]:
+                raise WrongSigningAlgorithm("{} != {}".format(header["alg"], algs["sign"]))
+            logger.debug("Raw JSON: %s", sanitize(jso))
+            logger.debug("JWS header: %s", sanitize(header))
+            if verify:
+                jso = self._verify_jws(txt, header, jso, key, keyjar, allow_none, **kwargs)
+            self.jws_header = header
 
         self.jwt = txt
         return self.from_dict(jso)
+
+    def _verify_jws(
+        self,
+        txt: str,
+        header: dict[str, Any],
+        jso: dict[str, Any],
+        key: list[Key] | None,
+        keyjar: KeyStore | None,
+        allow_none: bool,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """Verify the signature of `txt`, refreshing remote keys once on failure, and return its claims."""
+        if keyjar is None:
+            return json.loads(jose.verify(txt, key or [], allow_none=allow_none))
+
+        def _keys() -> list[Key]:
+            keys = list(key) if key is not None else keyjar.keys("", include_inactive=True)
+            if "sender" in kwargs:
+                keys.extend(keyjar.keys(kwargs["sender"], include_inactive=True))
+            return self.get_verify_keys(keyjar, keys, jso, header, **kwargs)
+
+        try:
+            return json.loads(jose.verify(txt, _keys(), allow_none=allow_none))
+        except jose.KeyNotFound:
+            # A kid miss already refetched the remote keys (throttled by the key store)
+            if "kid" in header:
+                raise
+        except jose.BadSignature:
+            pass
+        issuers = _key_issuers(jso, kwargs.get("opponent_id"), kwargs.get("sender"))
+        for issuer in issuers:
+            try:
+                keyjar.refresh(issuer, throttled=True)
+            except KeyStoreError as err:
+                logger.warning("%s", err)
+        return json.loads(jose.verify(txt, _keys(), allow_none=allow_none))
 
     def __str__(self):
         return "{}".format(self.to_dict())
@@ -729,8 +682,8 @@ class Message(MutableMapping):
         return item in self._dict
 
     def request(self, location, fragment_enc=False):
-        _l = as_unicode(location)
-        _qp = as_unicode(self.to_urlencoded())
+        _l = location.decode() if isinstance(location, bytes) else location
+        _qp = self.to_urlencoded()
         if fragment_enc:
             return "{}#{}".format(_l, _qp)
         else:
@@ -789,38 +742,33 @@ class Message(MutableMapping):
         else:
             raise ValueError("Can't update message using: '{}'".format(item))
 
-    def to_jwe(self, keys, enc, alg, lev=0):
+    def to_jwe(self, keys: Sequence[Key], enc: str, alg: str, lev: int = 0, allow_rsa1_5: bool = False) -> str:
         """Place the information in this instance in a JSON object.
 
         Make that JSON object the body of a JWT. Then encrypt that JWT using the specified algorithms
         and the given keys. Return the encrypted JWT.
 
-        :param keys: Dictionary, keys are key type and key is the value or
-        simple list.
+        :param keys: Candidate encryption keys; the first one suitable for `alg` is used
         :param enc: Content Encryption Algorithm
         :param alg: Key Management Algorithm
         :param lev: Used for JSON construction
+        :param allow_rsa1_5: Permit `alg` RSA1_5
         :return: An encrypted JWT. If encryption failed an exception will be raised.
         """
-        if isinstance(keys, dict):
-            keys = keyitems2keyreps(keys)
+        _key = jose.select_key(keys, alg, "encrypt")
+        if _key is None:
+            raise jose.KeyNotFound("No encryption key for alg={}".format(alg))
+        return jose.encrypt(self.to_json(lev).encode(), _key, alg, enc, allow_rsa1_5=allow_rsa1_5)
 
-        _jwe = JWE(self.to_json(lev), alg=alg, enc=enc)
-        return _jwe.encrypt(keys)
-
-    def from_jwe(self, msg, keys):
+    def from_jwe(self, msg: str, keys: Sequence[Key], allow_rsa1_5: bool = False):
         """Decrypt an encrypted JWT and load the JSON object that was the body of the JWT into this object.
 
         :param msg: An encrypted JWT
-        :param keys: Dictionary, keys are key type and key is the value or simple list.
+        :param keys: Candidate decryption keys
+        :param allow_rsa1_5: Accept a JWT encrypted with RSA1_5
         :return: The decrypted message. If decryption failed an exception will be raised.
         """
-        if isinstance(keys, dict):
-            keys = keyitems2keyreps(keys)
-
-        jwe = JWE()
-        _res = jwe.decrypt(msg, keys)
-        return self.from_json(_res.decode())
+        return self.from_json(jose.decrypt(msg, keys, allow_rsa1_5=allow_rsa1_5).decode())
 
     def copy(self):
         return copy.deepcopy(self)

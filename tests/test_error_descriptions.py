@@ -46,7 +46,7 @@ def test_authorization_endpoint_does_not_return_exception_text(provider, monkeyp
 
 def test_registration_key_loading_does_not_return_exception_text(provider, monkeypatch):
     provider.cdb["client1"] = {"client_id": "client1"}
-    monkeypatch.setattr(provider.keyjar, "load_keys", _boom)
+    monkeypatch.setattr(provider.keyjar, "load_provider_keys", _boom)
     request = RegistrationRequest(jwks_uri="https://client.example.com/jwks.json")
 
     resp = provider.do_client_registration(request, "client1")

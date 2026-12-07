@@ -1,3 +1,4 @@
+import base64
 import logging
 import warnings
 from collections.abc import MutableMapping
@@ -5,7 +6,6 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 import requests
-from jwkest import b64e
 
 from oic import CC_METHOD, OIDCONF_PATTERN, unreserved
 from oic.exception import CommunicationError
@@ -44,7 +44,7 @@ from oic.oauth2.message import (
 )
 from oic.oauth2.util import ENCODINGS, get_or_post, verify_header
 from oic.utils.http_util import BadRequest, Response, SeeOther
-from oic.utils.keyio import KeyJar
+from oic.utils.keystore import KeyStore
 from oic.utils.sdb import SessionBackend, session_update
 from oic.utils.settings import OauthClientSettings, OauthServerSettings, PyoidcSettings
 from oic.utils.time_util import utc_time_sans_frac
@@ -282,8 +282,8 @@ class Client(PBase):
             # Server might also use it for signing which means the
             # client uses it for verifying server signatures
             if self.keyjar is None:
-                self.keyjar = KeyJar()
-            self.keyjar.add_symmetric("", str(val))
+                self.keyjar = KeyStore()
+            self.keyjar.add_secret("", str(val).encode())
 
     client_secret = property(get_client_secret, set_client_secret)
 
@@ -621,6 +621,7 @@ class Client(PBase):
         :return: The parsed and to some extend verified response
         """
         _r2e = self.response2error
+        kwargs.setdefault("allow_rsa1_5", self.settings.allow_rsa1_5)
 
         if isinstance(info, dict) and sformat != "dict":
             raise TypeError("If info is a dict sformat must be dict")
@@ -1051,7 +1052,7 @@ class Client(PBase):
 
         try:
             _h = CC_METHOD[_method](_cv).digest()
-            code_challenge = b64e(_h).decode("ascii")
+            code_challenge = base64.urlsafe_b64encode(_h).rstrip(b"=").decode("ascii")
         except KeyError as err:
             raise Unsupported("PKCE Transformation method:{}".format(_method)) from err
 
@@ -1164,9 +1165,9 @@ class Client(PBase):
 
         if keys:
             if self.keyjar is None:
-                self.keyjar = KeyJar()
+                self.keyjar = KeyStore()
 
-            self.keyjar.load_keys(pcr, _pcr_issuer)
+            self.keyjar.load_provider_keys(_pcr_issuer, pcr)
 
     def provider_config(
         self,
@@ -1207,7 +1208,7 @@ class Server(PBase):
     def __init__(
         self,
         verify_ssl: bool | None = None,
-        keyjar: KeyJar | None = None,
+        keyjar: KeyStore | None = None,
         client_cert: str | tuple[str, str] | None = None,
         timeout: float | None = None,
         message_factory: type[MessageFactory] = OauthMessageFactory,
@@ -1221,7 +1222,7 @@ class Server(PBase):
             verify_ssl:
                 DEPRECATED
             keyjar:
-                Instance of :class:`KeyJar` with keys available to server.
+                Instance of :class:`KeyStore` with keys available to server.
             client_cert:
                 DEPRECATED
             timeout:
@@ -1276,13 +1277,14 @@ class Server(PBase):
         self,
         request: type[Message] = AuthorizationRequest,
         txt: str = "",
-        keyjar: KeyJar | None = None,
+        keyjar: KeyStore | None = None,
         verify: bool = True,
         **kwargs,
     ) -> Message:
         if not keyjar:
             keyjar = self.keyjar
 
+        kwargs.setdefault("allow_rsa1_5", self.settings.allow_rsa1_5)
         areq = request().deserialize(txt, "jwt", keyjar=keyjar, verify=verify, **kwargs)
         if verify:
             areq.verify()

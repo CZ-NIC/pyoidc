@@ -11,20 +11,23 @@ from oic.extension.message import (
     unpack_software_statement,
 )
 from oic.extension.provider import Provider
+from oic.jose import key_from_jwk, key_from_pem
 from oic.utils.authn.authn_context import AuthnBroker
 from oic.utils.authn.client import BearerHeader, ClientSecretBasic, ClientSecretPost, verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import Implicit
 from oic.utils.http_util import NoContent, Response, Unauthorized
-from oic.utils.keyio import build_keyjar
+from oic.utils.keystore import KeyStore
 
 BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "data/keys"))
 
-KEYS = [
-    {"type": "RSA", "key": os.path.join(BASE_PATH, "cert.key"), "use": ["enc", "sig"]},
-    {"type": "EC", "crv": "P-256", "use": ["sig"]},
-    {"type": "EC", "crv": "P-256", "use": ["enc"]},
-]
+
+def _keyjar() -> KeyStore:
+    with open(os.path.join(BASE_PATH, "cert.key"), "rb") as f:
+        key = key_from_pem(f.read())
+    keyjar = KeyStore()
+    keyjar.add_keys("", [key_from_jwk({**key.to_dict(private=True), "kid": key.thumbprint()})])
+    return keyjar
 
 
 def _eq(l1, l2):
@@ -34,8 +37,7 @@ def _eq(l1, l2):
 class TestSoftwareStatement:
     @pytest.fixture(autouse=True)
     def create_provider(self):
-        jwks, keyjar, kidd = build_keyjar(KEYS)
-        self.keyjar = keyjar
+        self.keyjar = _keyjar()
         self.issuer = "https://fedop.example.org"
 
     def test_pack(self):
@@ -262,10 +264,10 @@ class TestProvider:
         assert isinstance(resp, Unauthorized)
 
     def test_client_registration_with_software_statement(self):
-        jwks, keyjar, kidd = build_keyjar(KEYS)
+        keyjar = _keyjar()
         fed_operator = "https://fedop.example.org"
 
-        self.provider.keyjar[fed_operator] = keyjar[""]
+        self.provider.keyjar.add_jwks(fed_operator, keyjar.export_jwks(""))
         ss = make_software_statement(keyjar, fed_operator, client_id="foxtrot")
 
         args = {

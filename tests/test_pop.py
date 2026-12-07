@@ -2,7 +2,7 @@ import json
 
 from oic.extension.pop import PoPAS, PoPCallBack, PoPClient, PoPRS
 from oic.oauth2 import AccessTokenRequest, AccessTokenResponse
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import KeyStore
 
 __author__ = "roland"
 
@@ -36,12 +36,10 @@ JWKS = {
 }
 
 
-def init_keyjar():
+def init_keyjar() -> KeyStore:
     # Keys that are kept by the AS
-    kb = KeyBundle()
-    kb.do_keys(JWKS["keys"])
-    keyjar = KeyJar()
-    keyjar.add_kb("", kb)
+    keyjar = KeyStore()
+    keyjar.add_jwks("", JWKS)
     return keyjar
 
 

@@ -2,8 +2,9 @@ import os
 from urllib.parse import parse_qs
 
 import pytest
-from jwkest.jwk import SYMKey
 
+from oic.jose import key_from_pem, key_from_secret
+from oic.oauth2.message import Message
 from oic.oic.claims_provider import (
     ClaimsClient,
     ClaimsServer,
@@ -14,7 +15,7 @@ from oic.oic.claims_provider import (
 from oic.oic.message import OpenIDSchema
 from oic.utils.authn.client import verify_client
 from oic.utils.claims import ClaimsMode
-from oic.utils.keyio import KeyBundle, KeyJar, keybundle_from_local_file
+from oic.utils.keystore import KeyStore, KeyStoreError
 from oic.utils.userinfo import UserInfo
 
 __author__ = "rohe0002"
@@ -44,6 +45,18 @@ class TestClaimsClient:
         assert _eq(req.keys(), ["client_secret", "claims_names", "sub", "client_id"])
         assert req["sub"] == "norah"
         assert req["client_id"] == "client_1"
+
+    def test_verify_keys(self):
+        own, issuer = key_from_secret(b"own-secret-own-secret"), key_from_secret(b"claims-secret-claims")
+        self.cc.keyjar.add_keys("", [own])
+        self.cc.keyjar.add_keys("https://example.com", [issuer])
+        keys = self.cc._verify_keys("https://example.com/claims")
+        assert keys[0] is issuer
+        assert own in keys
+
+    def test_verify_keys_unknown_issuer(self):
+        with pytest.raises(KeyStoreError):
+            self.cc._verify_keys("https://other.example.com/claims")
 
     def test_request_info(self):
         request_args = {"sub": "norah", "claims_names": ["gender", "birthdate"]}
@@ -79,7 +92,7 @@ class TestUserClaimsResponse:
     def test_init(self):
         info = user_info(None, USERDB, "diana")
 
-        keys = [SYMKey(key="hemlig")]
+        keys = [key_from_secret(b"hemlig")]
         cresp = UserClaimsResponse(jwt=info.to_jwt(key=keys, algorithm="HS256"), claims_names=list(info.keys()))
 
         assert _eq(list(cresp.keys()), ["jwt", "claims_names"])
@@ -116,6 +129,23 @@ class TestClaimsServer:
         assert _eq(ucr["claims_names"], ["gender", "birthdate"])
         assert "jwt" in ucr
 
+    def test_claims_endpoint_aggregated_jwt_verifies(self):
+        cc = ClaimsClient(client_id="client_1")
+        cc.client_secret = "hemlig"
+        req = cc.construct_UserClaimsRequest(request_args={"sub": "diana", "claims_names": ["gender", "birthdate"]})
+
+        resp = self.srv.claims_endpoint(req.to_urlencoded(), "")
+        ucr = UserClaimsResponse().deserialize(resp.message, "json")
+
+        claims = Message().from_jwt(ucr["jwt"], keyjar=self.srv.keyjar)
+        assert claims.jws_header["alg"] == "RS256"
+        assert claims["gender"] == "female"
+        assert claims["birthdate"] == "02/14/2012"
+
+    def test_client_secret_added_as_signing_key(self):
+        keys = self.srv.srvmethod.keyjar.keys("client_1")
+        assert [(key.kty, key.use) for key in keys] == [("oct", "sig")]
+
     def test_claims_info_endpoint(self):
         self.srv.info_store["access_token"] = {
             "sub": "some_sub",
@@ -130,17 +160,13 @@ class TestClaimsServer:
         ucr.verify()
         assert _eq(ucr["claims_names"], ["gender", "birthdate"])
 
-    @pytest.fixture(scope="session")
-    def keyjar(self):
-        symkey = KeyBundle(
-            [
-                {"kty": "oct", "key": "abcdefghijklmnop", "use": "ver"},
-                {"kty": "oct", "key": "abcdefghijklmnop", "use": "sig"},
-            ]
-        )
+    @pytest.fixture
+    def keyjar(self) -> KeyStore:
         base_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "data/keys"))
-        rsakey = keybundle_from_local_file(os.path.abspath(os.path.join(base_path, "rsa.key")), "rsa", ["ver", "sig"])
-        keyjar = KeyJar()
-        keyjar["client1"] = [symkey, rsakey]
-        keyjar[""] = rsakey
+        with open(os.path.join(base_path, "rsa.key"), "rb") as f:
+            rsakey = key_from_pem(f.read())
+        keyjar = KeyStore()
+        keyjar.add_secret("client1", b"abcdefghijklmnop", use="sig")
+        keyjar.add_keys("client1", [rsakey])
+        keyjar.add_keys("", [rsakey])
         return keyjar

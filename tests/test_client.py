@@ -2,17 +2,18 @@ import base64
 import json
 import os
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import quote_plus
 
 import pytest
-from jwkest import as_bytes, b64e
-from jwkest.jwk import RSAKey, SYMKey, rsa_load
-from jwkest.jws import JWS
-from jwkest.jwt import JWT
+import responses
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from oic.exception import FailedAuthentication
 from oic.extension.provider import Provider
+from oic.jose import Key, key_from_jwk, key_from_pem, key_from_secret, keys_to_jwks, peek, sign, verify
 from oic.oauth2 import Client
 from oic.oauth2.grant import Grant
 from oic.oauth2.message import (
@@ -33,15 +34,30 @@ from oic.utils.authn.client import (
     ClientSecretJWT,
     ClientSecretPost,
     PrivateKeyJWT,
+    check_key_availability,
     valid_client_info,
     verify_client,
 )
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import Implicit
 from oic.utils.http_util import Response
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import KeyStore
 
 BASE_PATH = os.path.abspath(os.path.dirname(__file__))
+
+
+def _rsa_key() -> Key:
+    with open(os.path.join(BASE_PATH, "data/keys/rsa.key"), "rb") as f:
+        return key_from_pem(f.read())
+
+
+def _other_rsa_key() -> Key:
+    native = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key_from_pem(
+        native.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+    )
 
 
 class DummyAuthn(UserAuthnMethod):
@@ -189,14 +205,7 @@ class TestClientSecretPost:
 
 class TestPrivateKeyJWT:
     def test_construct(self, client):
-        _key = rsa_load(os.path.join(BASE_PATH, "data/keys/rsa.key"))
-        kc_rsa = KeyBundle(
-            [
-                {"key": _key, "kty": "RSA", "use": "ver"},
-                {"key": _key, "kty": "RSA", "use": "sig"},
-            ]
-        )
-        client.keyjar[""] = kc_rsa
+        client.keyjar.add_keys("", [_rsa_key()])
         client.token_endpoint = "https://example.com/token"
         client.provider_info = {
             "issuer": "https://example.com/",
@@ -207,11 +216,41 @@ class TestPrivateKeyJWT:
         http_args = pkj.construct(cis, algorithm="RS256", authn_endpoint="token")
         assert http_args == {}
         cas = cis["client_assertion"]
-        _jwt = JWT().unpack(cas)
-        jso = _jwt.payload()
+        header, jso = peek(cas)
+        assert jso is not None
         assert _eq(jso.keys(), ["aud", "iss", "sub", "jti", "exp", "iat"])
-        assert _jwt.headers == {"alg": "RS256"}
+        assert header == {"alg": "RS256"}
         assert jso["aud"] == [client.provider_info["token_endpoint"]]
+
+    @staticmethod
+    def _two_keys(client) -> None:
+        client.keyjar.add_keys(
+            "",
+            [
+                key_from_jwk({**key.to_dict(private=True), "kid": kid})
+                for kid, key in [("first", _rsa_key()), ("second", _other_rsa_key())]
+            ],
+        )
+        client.provider_info = {"issuer": "https://example.com/", "token_endpoint": "https://example.com/token"}
+
+    def test_construct_kid_from_client_config(self, client):
+        self._two_keys(client)
+        client.kid["sig"]["RSA"] = "second"
+        cis = AccessTokenRequest()
+        PrivateKeyJWT(client).construct(cis, algorithm="RS256", authn_endpoint="token")
+        assert peek(cis["client_assertion"])[0]["kid"] == "second"
+
+    def test_construct_kid_argument(self, client):
+        self._two_keys(client)
+        cis = AccessTokenRequest()
+        PrivateKeyJWT(client).construct(cis, algorithm="RS256", authn_endpoint="token", kid="second")
+        assert peek(cis["client_assertion"])[0]["kid"] == "second"
+
+    def test_construct_without_kid_uses_first(self, client):
+        self._two_keys(client)
+        cis = AccessTokenRequest()
+        PrivateKeyJWT(client).construct(cis, algorithm="RS256", authn_endpoint="token")
+        assert peek(cis["client_assertion"])[0]["kid"] == "first"
 
 
 class TestClientSecretJWT_TE:
@@ -229,13 +268,12 @@ class TestClientSecretJWT_TE:
         assert cis["client_assertion_type"] == JWT_BEARER
         assert "client_assertion" in cis
         cas = cis["client_assertion"]
-        _jwt = JWT().unpack(cas)
-        jso = _jwt.payload()
+        header, jso = peek(cas)
+        assert jso is not None
         assert _eq(jso.keys(), ["aud", "iss", "sub", "jti", "exp", "iat"])
-        assert _jwt.headers == {"alg": "HS256"}
+        assert header == {"alg": "HS256"}
 
-        _rj = JWS()
-        info = _rj.verify_compact(cas, [SYMKey(k=b64e(as_bytes(client.client_secret)))])
+        info = json.loads(verify(cas, [key_from_secret(client.client_secret.encode())]))
 
         assert _eq(info.keys(), ["aud", "iss", "sub", "jti", "exp", "iat"])
         assert info["aud"] == [client.provider_info["token_endpoint"]]
@@ -256,16 +294,65 @@ class TestClientSecretJWT_UI:
         assert cis["client_assertion_type"] == JWT_BEARER
         assert "client_assertion" in cis
         cas = cis["client_assertion"]
-        _jwt = JWT().unpack(cas)
-        jso = _jwt.payload()
+        header, jso = peek(cas)
+        assert jso is not None
         assert _eq(jso.keys(), ["aud", "iss", "sub", "jti", "exp", "iat"])
-        assert _jwt.headers == {"alg": "HS256"}
+        assert header == {"alg": "HS256"}
 
-        _rj = JWS()
-        info = _rj.verify_compact(cas, [SYMKey(k=b64e(as_bytes(client.client_secret)))])
+        info = json.loads(verify(cas, [key_from_secret(client.client_secret.encode())]))
 
         assert _eq(info.keys(), ["aud", "iss", "sub", "jti", "exp", "iat"])
         assert info["aud"] == [client.provider_info["issuer"]]
+
+
+class TestJWSAuthnVerify:
+    @staticmethod
+    def _server(keyjar: KeyStore) -> SimpleNamespace:
+        return SimpleNamespace(keyjar=keyjar, cdb={"A": {}}, baseurl="https://example.com/")
+
+    @staticmethod
+    def _assertion(client, method, algorithm: str) -> AccessTokenRequest:
+        client.provider_info = {
+            "issuer": "https://example.com/",
+            "token_endpoint": "https://example.com/token",
+        }
+        cis = AccessTokenRequest()
+        method(client).construct(cis, algorithm=algorithm, authn_endpoint="token")
+        return cis
+
+    def test_private_key_jwt(self, client):
+        key = _rsa_key()
+        client.keyjar.add_keys("", [key])
+        cis = self._assertion(client, PrivateKeyJWT, "RS256")
+
+        keyjar = KeyStore()
+        keyjar.add_keys("A", [key_from_jwk(key.to_dict())])
+        assert PrivateKeyJWT(self._server(keyjar)).verify(cis) == ("A", "private_key_jwt")
+        assert cis["parsed_client_assertion"]["iss"] == "A"
+
+    def test_private_key_jwt_bad_signature(self, client):
+        client.keyjar.add_keys("", [_rsa_key()])
+        cis = self._assertion(client, PrivateKeyJWT, "RS256")
+
+        keyjar = KeyStore()
+        keyjar.add_keys("A", [key_from_jwk(_other_rsa_key().to_dict())])
+        with pytest.raises(AuthnFailure):
+            PrivateKeyJWT(self._server(keyjar)).verify(cis)
+
+    def test_client_secret_jwt(self, client):
+        cis = self._assertion(client, ClientSecretJWT, "HS256")
+
+        keyjar = KeyStore()
+        keyjar.add_secret("A", b"boarding pass")
+        assert ClientSecretJWT(self._server(keyjar)).verify(cis) == ("A", "client_secret_jwt")
+
+    def test_client_secret_jwt_bad_signature(self, client):
+        cis = self._assertion(client, ClientSecretJWT, "HS256")
+
+        keyjar = KeyStore()
+        keyjar.add_secret("A", b"another secret")
+        with pytest.raises(AuthnFailure):
+            ClientSecretJWT(self._server(keyjar)).verify(cis)
 
 
 class TestValidClientInfo:
@@ -345,14 +432,13 @@ class TestJWSAuthnMethodVerify:
         return f"{_b64u({'alg': 'none', 'typ': 'JWT'})}.{_b64u(payload)}."
 
     def _make_provider(self, session_db_factory):
-        raw_rsa = rsa_load(os.path.join(BASE_PATH, "data", "keys", "rsa.key"))
-        rsa_key = RSAKey(key=raw_rsa, use="sig")
-        sym_key = SYMKey(key="client-secret-value", use="sig")
+        rsa_key = _rsa_key()
+        sym_key = key_from_secret(b"client-secret-value")
 
-        keyjar = KeyJar()
-        keyjar["client_pkjwt"] = [KeyBundle([{"kty": "RSA", "key": raw_rsa, "use": "sig"}])]
-        keyjar["client_secretjwt"] = [KeyBundle([{"kty": "oct", "key": b"client-secret-value", "use": "sig"}])]
-        keyjar["client_basic"] = [KeyBundle([{"kty": "oct", "key": b"client-secret-value", "use": "sig"}])]
+        keyjar = KeyStore()
+        keyjar.add_keys("client_pkjwt", [key_from_jwk(rsa_key.to_dict())])
+        keyjar.add_secret("client_secretjwt", b"client-secret-value")
+        keyjar.add_secret("client_basic", b"client-secret-value")
 
         cdb = {
             "client_pkjwt": {
@@ -486,3 +572,37 @@ class TestJWSAuthnMethodVerify:
             client_assertion=hs_assertion,
         )
         assert verify_client(prov, areq_hs, authn="") == "client_secretjwt"
+
+
+class TestCheckKeyAvailability:
+    @staticmethod
+    def _server(cinfo: dict) -> SimpleNamespace:
+        return SimpleNamespace(keyjar=KeyStore(), cdb={"some_cid": cinfo})
+
+    @staticmethod
+    def _jwt() -> str:
+        return sign(b'{"iss": "some_cid"}', key_from_secret(b"top secret"), "HS256")
+
+    def test_secret(self):
+        server = self._server({"client_secret": "top secret"})
+        check_key_availability(server, self._jwt())
+        assert [key.kty for key in server.keyjar.keys("some_cid")] == ["oct"]
+
+    def test_jwks(self):
+        server = self._server({"client_secret": "top secret", "jwks": keys_to_jwks([_rsa_key()])})
+        check_key_availability(server, self._jwt())
+        assert [key.kty for key in server.keyjar.keys("some_cid")] == ["oct", "RSA"]
+
+    def test_jwks_uri(self):
+        server = self._server({"client_secret": "top secret", "jwks_uri": "https://example.com/key"})
+        check_key_availability(server, self._jwt())
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, "https://example.com/key", json=keys_to_jwks([_rsa_key()]))
+            assert [key.kty for key in server.keyjar.keys("some_cid")] == ["oct", "RSA"]
+            assert len(rsps.calls) == 1
+
+    def test_known_client_untouched(self):
+        server = self._server({"client_secret": "top secret"})
+        server.keyjar.add_keys("some_cid", [_rsa_key()])
+        check_key_availability(server, self._jwt())
+        assert [key.kty for key in server.keyjar.keys("some_cid")] == ["RSA"]

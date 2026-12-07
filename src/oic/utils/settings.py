@@ -47,6 +47,11 @@ class PyoidcSettings(BaseSettings):
     Can be specified either as a single float or as a tuple of floats.
     For more details, refer to ``requests`` documentation.
     """
+    allow_rsa1_5: bool = False
+    """
+    Allow the ``RSA1_5`` JWE key management algorithm, which is insecure and disabled by default.
+    Providers advertise it only when enabled.
+    """
 
 
 class ClientSettings(PyoidcSettings):
