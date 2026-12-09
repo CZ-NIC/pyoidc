@@ -74,6 +74,7 @@ setup(
         "pycryptodomex",
         "pydantic-settings>=2.7.0",
         "pyjwkest>=1.3.6",
+        "joserfc>=1.7.5",
         "mako",
         "cryptography",
         "defusedxml",
