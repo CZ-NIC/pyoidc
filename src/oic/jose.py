@@ -34,6 +34,7 @@ __all__ = [
     "decrypt",
     "encrypt",
     "key_from_jwk",
+    "key_from_native",
     "key_from_pem",
     "key_from_secret",
     "keys_from_jwks",
@@ -103,6 +104,14 @@ _OKP_TYPES = (
     x25519.X25519PublicKey,
     x448.X448PrivateKey,
     x448.X448PublicKey,
+)
+_NATIVE_PRIVATE_TYPES = (
+    rsa.RSAPrivateKey,
+    ec.EllipticCurvePrivateKey,
+    ed25519.Ed25519PrivateKey,
+    ed448.Ed448PrivateKey,
+    x25519.X25519PrivateKey,
+    x448.X448PrivateKey,
 )
 # Prefixes of asymmetric keys that must not be used as HMAC secrets
 _ASYMMETRIC_KEY_PREFIXES = (b"-----BEGIN ", b"---- BEGIN ", b"ssh-rsa ", b"ssh-dss ", b"ssh-ed25519 ", b"ecdsa-sha2-")
@@ -243,17 +252,29 @@ class Key:
         """Export as a JWK; a public key is exported as public even when `private` is set.
 
         Raises:
-            KeyFormatError: A symmetric key is exported without `private`.
+            KeyFormatError: A symmetric key is exported without `private`, or a key from `key_from_native` with it.
         """
         if isinstance(self._key, OctKey) and not private:
             raise KeyFormatError("Symmetric keys have no public form")
+        self._check_exportable(private)
         return dict(self._key.as_dict(private=private and self._key.is_private))
 
     def to_pem(self, private: bool = False) -> bytes:
-        """Export as PEM; a public key is exported as public even when `private` is set."""
+        """Export as PEM; a public key is exported as public even when `private` is set.
+
+        Raises:
+            KeyFormatError: The key is symmetric, or from `key_from_native` and exported with `private`.
+        """
         if isinstance(self._key, OctKey):
             raise KeyFormatError("Symmetric keys have no PEM form")
+        self._check_exportable(private)
         return self._key.as_pem(private=private and self._key.is_private)
+
+    def _check_exportable(self, private: bool) -> None:
+        """Refuse a private export of a key whose JWK holds only the public half (see `key_from_native`)."""
+        asymmetric_private = self._key.is_private and not isinstance(self._key, OctKey)
+        if private and asymmetric_private and "d" not in self._key.dict_value:
+            raise KeyFormatError("Private key material is not exportable")
 
 
 def key_from_jwk(jwk: dict[str, Any], from_secret: bool = False) -> Key:
@@ -269,18 +290,56 @@ def key_from_pem(data: bytes, password: bytes | None = None) -> Key:
     """Load an RSA, EC or OKP key from a PEM private or public key."""
     native = _load_pem(data, password)
     with _importing():
-        backend_key: _BackendKey
-        if isinstance(native, (rsa.RSAPrivateKey, rsa.RSAPublicKey)):
-            backend_key = RSAKey.import_key(native)
-        elif isinstance(native, (ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey)):
-            backend_key = ECKey.import_key(native)
-        elif isinstance(native, _OKP_TYPES):
-            backend_key = OKPKey.import_key(native)
-        else:
-            raise KeyFormatError("Unsupported PEM key type: {}".format(type(native).__name__))
+        backend_key = _native_key_class(native).import_key(native)
         # Fail here for keys joserfc cannot express as a JWK (e.g. unsupported curves)
         backend_key.as_dict()
         return Key(backend_key)
+
+
+def key_from_native(private_key: Any, kid: str | None = None, use: str | None = None, alg: str | None = None) -> Key:
+    """Load an RSA, EC or OKP key from a `cryptography` private key object, optionally with `kid`, `use` and `alg`.
+
+    `alg` restricts the key to one signing or key management algorithm, e.g. the only mechanism an HSM permits for
+    it; it must fit the key type, curve and `use`.
+
+    The private half is never read: only the object's `public_key()` and its signing, decryption or key exchange
+    methods are called. This admits keys whose private material cannot be extracted, such as keys in a hardware
+    security module exposed through PKCS#11 as `cryptography` key objects. For the same reason, such a key cannot be
+    exported with `private`.
+    """
+    if not isinstance(private_key, _NATIVE_PRIVATE_TYPES):
+        raise KeyFormatError("Expected a cryptography private key, got {}".format(type(private_key).__name__))
+    # Each backend class accepts only its own key types; `_native_key_class` pairs them at runtime
+    native = cast(Any, private_key)
+    key_class = _native_key_class(native)
+    members = {name: value for name, value in (("kid", kid), ("use", use), ("alg", alg)) if value is not None}
+    with _importing():
+        # joserfc takes the given JWK as the key's dict form instead of exporting the private numbers
+        public = key_class.import_key(native.public_key()).as_dict()
+        key = Key(key_class(native, {**public, **members}))
+    if alg is not None and not _fits(key, alg):
+        raise KeyFormatError("Algorithm {} does not fit this key".format(alg))
+    return key
+
+
+def _fits(key: Key, alg: str) -> bool:
+    """Return whether the private `key` can sign or decrypt with `alg`."""
+    if alg in _KEY_REQUIREMENTS:
+        return _is_suitable(key, alg, "sign")
+    if alg in _ENCRYPTION_KEY_REQUIREMENTS:
+        return _is_suitable_for_encryption(key, alg, decrypting=True)
+    return False
+
+
+def _native_key_class(native: Any) -> type[RSAKey | ECKey | OKPKey]:
+    """Return the backend key class holding a `cryptography` key object."""
+    if isinstance(native, (rsa.RSAPrivateKey, rsa.RSAPublicKey)):
+        return RSAKey
+    if isinstance(native, (ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey)):
+        return ECKey
+    if isinstance(native, _OKP_TYPES):
+        return OKPKey
+    raise KeyFormatError("Unsupported key type: {}".format(type(native).__name__))
 
 
 def _load_pem(data: bytes, password: bytes | None) -> Any:

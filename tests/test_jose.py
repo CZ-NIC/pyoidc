@@ -31,6 +31,7 @@ from oic.jose import (
     decrypt,
     encrypt,
     key_from_jwk,
+    key_from_native,
     key_from_pem,
     key_from_secret,
     keys_from_jwks,
@@ -454,6 +455,20 @@ BAD_INPUTS: list[Callable[[], object]] = [
     lambda: keys_from_jwks("[]"),
     lambda: keys_from_jwks({"keys": "foo"}),
     lambda: keys_from_jwks({"keys": [{"kty": "foo"}]}),
+    lambda: key_from_native(NATIVE_KEYS["RSA"].public_key()),
+    lambda: key_from_native(object()),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], use="foo"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], alg="foo"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], alg="none"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], alg="ES256"),
+    lambda: key_from_native(NATIVE_KEYS["P-256"], alg="ES384"),
+    lambda: key_from_native(NATIVE_KEYS["Ed25519"], alg="RS256"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], use="enc", alg="RS256"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], use="sig", alg="RSA-OAEP"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], alg="ECDH-ES"),
+    lambda: key_from_native(NATIVE_KEYS["Ed25519"], alg="ECDH-ES"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], alg="A128KW"),
+    lambda: key_from_native(NATIVE_KEYS["RSA"], alg="A128GCM"),
 ]
 
 
@@ -466,7 +481,7 @@ def test_bad_input(load):
 def test_pem_unsupported_key_type(monkeypatch):
     # PEM types cryptography loads but joserfc cannot hold (DSA, DH) are all deprecated upstream
     monkeypatch.setattr("oic.jose._load_pem", lambda data, password: object())
-    with pytest.raises(KeyFormatError, match="Unsupported PEM key type"):
+    with pytest.raises(KeyFormatError, match="Unsupported key type"):
         key_from_pem(b"")
 
 
@@ -1115,3 +1130,94 @@ def test_verify_crit_header_rejected(header):
     assert verify(_hs256_with_header({"alg": "HS256"}, secret), [key_from_secret(secret)]) == b'{"a": 1}'
     with pytest.raises(JoseError):
         verify(_hs256_with_header(header, secret), [key_from_secret(secret)])
+
+
+def _non_extractable(native):
+    """Wrap `native` like an HSM key exposed through PKCS#11: usable, but its private half cannot be read."""
+    base = next(
+        kind
+        for kind in (
+            rsa.RSAPrivateKey,
+            ec.EllipticCurvePrivateKey,
+            ed25519.Ed25519PrivateKey,
+            ed448.Ed448PrivateKey,
+            x25519.X25519PrivateKey,
+        )
+        if isinstance(native, kind)
+    )
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("private key material is not extractable")
+
+    def delegate(name):
+        if isinstance(getattr(base, name), property):
+            return property(lambda self: getattr(native, name))
+        if name in ("__copy__", "__deepcopy__"):
+            return lambda self, *args: self
+        return lambda self, *args, **kwargs: getattr(native, name)(*args, **kwargs)
+
+    members = {name: refuse if name.startswith("private_") else delegate(name) for name in base.__abstractmethods__}
+    return type("NonExtractable" + base.__name__, (base,), members)()
+
+
+@pytest.mark.parametrize("alg", ["RS256", "PS256", "ES256", "ES512", "EdDSA"])
+def test_native_non_extractable_round_trip(alg):
+    key = key_from_native(_non_extractable(NATIVE_KEYS[_key_name(alg)]), kid="hsm-1")
+    token = sign(PAYLOAD, key, alg)
+    assert _header(token) == {"alg": alg, "kid": "hsm-1"}
+    assert verify(token, [key_from_jwk({**KEYS[_key_name(alg)].to_dict(), "kid": "hsm-1"})]) == PAYLOAD
+    assert verify(token, [key]) == PAYLOAD
+
+
+def test_native_public_form():
+    native = NATIVE_KEYS["P-256"]
+    key = key_from_native(_non_extractable(native), kid="hsm-1", use="sig")
+    public = KEYS["P-256"].to_dict()
+    assert key.to_dict() == {**public, "kid": "hsm-1", "use": "sig"}
+    assert keys_to_jwks([key]) == {"keys": [key.to_dict()]}
+    assert key.to_pem() == _pem(native, private=False)
+    assert key.thumbprint() == KEYS["P-256"].thumbprint()
+    assert (key.kid, key.use, key.kty) == ("hsm-1", "sig", "EC")
+
+
+@pytest.mark.parametrize("native", [_non_extractable(NATIVE_KEYS["RSA"]), NATIVE_KEYS["RSA"]])
+def test_native_private_export(native):
+    key = key_from_native(native)
+    with pytest.raises(KeyFormatError, match="not exportable"):
+        key.to_dict(private=True)
+    with pytest.raises(KeyFormatError, match="not exportable"):
+        key.to_pem(private=True)
+    with pytest.raises(KeyFormatError, match="not exportable"):
+        keys_to_jwks([key], private=True)
+
+
+def test_native_use_enc_cannot_sign():
+    with pytest.raises(KeyNotFound):
+        sign(PAYLOAD, key_from_native(_non_extractable(NATIVE_KEYS["RSA"]), use="enc"), "RS256")
+
+
+def test_native_alg_restricts_key():
+    key = key_from_native(_non_extractable(NATIVE_KEYS["RSA"]), kid="hsm-1", alg="RS256")
+    assert key.alg == "RS256"
+    assert key.to_dict()["alg"] == "RS256"
+    assert verify(sign(PAYLOAD, key, "RS256"), [key_from_jwk(key.to_dict())]) == PAYLOAD
+    with pytest.raises(KeyNotFound):
+        sign(PAYLOAD, key, "PS256")
+
+
+@pytest.mark.parametrize(
+    "native, alg",
+    [
+        (NATIVE_KEYS["RSA"], "RSA-OAEP"),
+        (NATIVE_KEYS["RSA"], "RSA-OAEP-256"),
+        (NATIVE_KEYS["P-256"], "ECDH-ES"),
+        (NATIVE_KEYS["P-384"], "ECDH-ES+A256KW"),
+        (x25519.X25519PrivateKey.generate(), "ECDH-ES+A128KW"),
+    ],
+)
+def test_native_non_extractable_decrypt(native, alg):
+    key = key_from_native(_non_extractable(native), kid="hsm-enc", use="enc", alg=alg)
+    token = encrypt(PAYLOAD, key_from_jwk(key.to_dict()), alg, "A256GCM")
+    assert decrypt(token, [key]) == PAYLOAD
+    with pytest.raises(KeyNotFound):
+        sign(PAYLOAD, key, "RS256" if key.kty == "RSA" else "ES256")
