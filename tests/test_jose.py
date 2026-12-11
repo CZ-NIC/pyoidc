@@ -20,6 +20,8 @@ from oic.jose import (
     ALLOWED_SIGNING_ALGS,
     BadSignature,
     DecryptionError,
+    ExpiredToken,
+    InvalidClaim,
     JoseError,
     Key,
     KeyFormatError,
@@ -28,6 +30,7 @@ from oic.jose import (
     _backend,
     _jwe_registry,
     _registry,
+    create_jwt,
     decrypt,
     encrypt,
     key_from_jwk,
@@ -36,8 +39,12 @@ from oic.jose import (
     key_from_secret,
     keys_from_jwks,
     keys_to_jwks,
+    left_hash,
+    peek,
+    select_key,
     sign,
     verify,
+    verify_jwt,
 )
 
 BASE_PATH = Path(__file__).parent
@@ -1016,6 +1023,19 @@ def test_jwe_unknown_zip():
         encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM", headers={"zip": "GZIP"})
 
 
+def test_jwe_nested_jwt():
+    claims = {"iss": "x", "aud": "y"}
+    token = encrypt(
+        create_jwt(claims, KEYS["P-256"], "ES256").encode(),
+        KEYS["RSA"],
+        "RSA-OAEP",
+        "A128CBC-HS256",
+        headers={"cty": "JWT"},
+    )
+    assert _header(token)["cty"] == "JWT"
+    assert verify_jwt(decrypt(token, [KEYS["RSA"]]).decode(), [KEYS["P-256"]]) == claims
+
+
 RFC7516_A2_KEY = {
     "kty": "RSA",
     "n": "sXchDaQebHnPiGvyDOAT4saGEUetSyo9MKLOoWFsueri23bOdgWp4Dy1WlUzewbgBHod5pcM9H95GQRV3JDXboIRROSBigeC5yjU1hGzHHyXs"
@@ -1065,6 +1085,69 @@ def test_jwe_rfc7516_a3_a128kw():
     assert decrypt(RFC7516_A3_TOKEN, [key_from_jwk({"kty": "oct", "k": "GawgguFyGrWKav7AX4VKUg"})]) == PLAINTEXT
 
 
+NOW = 1_700_000_000
+
+
+def test_jwt_round_trip():
+    claims = {"iss": "x", "exp": NOW + 60}
+    token = create_jwt(claims, KEYS["RSA"], "RS256")
+    assert _header(token) == {"alg": "RS256"}
+    assert verify_jwt(token, [_public(KEYS["RSA"])], now=NOW) == claims
+
+
+def test_jwt_headers():
+    token = create_jwt({"iss": "x"}, KEYS["RSA"], "RS256", headers={"typ": "JWT"})
+    assert _header(token) == {"alg": "RS256", "typ": "JWT"}
+
+
+@pytest.mark.parametrize(
+    "claim,offset,error", [("exp", -10, ExpiredToken), ("nbf", 10, InvalidClaim), ("iat", 10, InvalidClaim)]
+)
+def test_jwt_time_claims(claim, offset, error):
+    claims = {"iss": "x", claim: NOW + offset}
+    token = create_jwt(claims, KEYS["oct"], "HS256")
+    with pytest.raises(error) as exc:
+        verify_jwt(token, [KEYS["oct"]], now=NOW)
+    assert exc.type is error
+    assert verify_jwt(token, [KEYS["oct"]], leeway=30, now=NOW) == claims
+
+
+def test_jwt_no_time_claims():
+    assert verify_jwt(create_jwt({"iss": "x"}, KEYS["oct"], "HS256"), [KEYS["oct"]], now=NOW) == {"iss": "x"}
+
+
+@pytest.mark.parametrize(
+    "payload", [b"not json", b"[1]", b'{"exp":"soon"}', b'{"exp":NaN}', b'{"exp":Infinity}', b'{"nbf":-Infinity}']
+)
+def test_jwt_bad_claims(payload):
+    with pytest.raises(InvalidClaim) as exc:
+        verify_jwt(sign(payload, KEYS["oct"], "HS256"), [KEYS["oct"]])
+    assert exc.type is InvalidClaim
+
+
+@pytest.mark.parametrize("claims", [{"exp": float("nan")}, {"exp": float("inf")}, {"iss": object()}])
+def test_create_jwt_bad_claims(claims):
+    with pytest.raises(InvalidClaim):
+        create_jwt(claims, KEYS["oct"], "HS256")
+
+
+def test_jwt_bad_signature():
+    token = create_jwt({"iss": "x"}, KEYS["oct"], "HS256")
+    with pytest.raises(BadSignature):
+        verify_jwt(token, [OTHER_KEYS["oct"]])
+
+
+def test_jwt_none():
+    with pytest.raises(UnsupportedAlgorithm):
+        create_jwt({"iss": "x"}, None, "none")
+    with pytest.warns(UserWarning, match='"none"'):
+        token = create_jwt({"iss": "x"}, None, "none", allow_none=True)
+    with pytest.raises(UnsupportedAlgorithm):
+        verify_jwt(token, [])
+    with pytest.warns(UserWarning, match='"none"'):
+        assert verify_jwt(token, [], allow_none=True) == {"iss": "x"}
+
+
 def test_jwe_custom_header():
     headers = {"foo": "bar", "alg": "dir", "enc": "A256GCM", "kid": "x"}
     token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM", headers=headers)
@@ -1107,6 +1190,107 @@ def test_jwe_oversized_header():
     with pytest.raises(JoseError) as exc:
         decrypt(token, [KEYS["RSA"]])
     assert exc.type is JoseError
+
+
+def test_peek_jws():
+    token = sign(PAYLOAD, _with(KEYS["RSA"], kid="k1"), "RS256", headers={"typ": "JWT"})
+    assert peek(token) == ({"typ": "JWT", "alg": "RS256", "kid": "k1"}, json.loads(PAYLOAD))
+
+
+def test_peek_unverified():
+    assert peek(_tampered(sign(PAYLOAD, KEYS["RSA"], "RS256"), 2))[1] == json.loads(PAYLOAD)
+
+
+def test_peek_jwe():
+    token = encrypt(PLAINTEXT, KEYS["RSA"], "RSA-OAEP", "A128GCM")
+    assert peek(token) == ({"alg": "RSA-OAEP", "enc": "A128GCM"}, None)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "",
+        "not a token",
+        '{"a": "b.c.d"}',
+        "a.b",
+        "a.b.c.d",
+        ".".join([_b64(b"[]"), _b64(PAYLOAD), ""]),
+        ".".join([_b64(b'{"typ": "JWT"}'), _b64(PAYLOAD), ""]),
+        ".".join([_b64(b'{"alg": "RS256"}'), _b64(b"not json"), ""]),
+        ".".join([_b64(b'{"alg": "RS256"}'), _b64(b"[1]"), ""]),
+    ],
+)
+def test_peek_malformed(token):
+    with pytest.raises(JoseError):
+        peek(token)
+
+
+@pytest.mark.parametrize(
+    "value, alg, expected",
+    [
+        # OpenID Connect Core 1.0, appendix A.3 and A.4
+        ("jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y", "RS256", "77QmUPtjPfzWtF2AnpK9RQ"),
+        ("Qcb0Orv1zh30vL1MPRsbm-diHiMwcLyZvn1arpZv-Jxf_11jnpEX3Tgfvk", "RS256", "LDktKdoQak3Pk0cnXxCltA"),
+        (b"Qcb0Orv1zh30vL1MPRsbm-diHiMwcLyZvn1arpZv-Jxf_11jnpEX3Tgfvk", "HS256", "LDktKdoQak3Pk0cnXxCltA"),
+    ],
+)
+def test_left_hash_vectors(value, alg, expected):
+    assert left_hash(value, alg) == expected
+
+
+@pytest.mark.parametrize(
+    "alg, size",
+    [("ES384", 24), ("PS512", 32), ("EdDSA", 32)],
+)
+def test_left_hash_size(alg, size):
+    value = left_hash("code", alg)
+    assert len(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))) == size
+
+
+@pytest.mark.parametrize("alg", ["none", "RSA-OAEP", "XX256"])
+def test_left_hash_unsupported(alg):
+    with pytest.raises(UnsupportedAlgorithm):
+        left_hash("code", alg)
+
+
+def test_select_key_sign():
+    keys = [KEYS["P-256"], _public(KEYS["RSA"]), KEYS["RSA"]]
+    assert select_key(keys, "RS256", "sign") is KEYS["RSA"]
+
+
+def test_select_key_verify_public():
+    public = _public(KEYS["RSA"])
+    assert select_key([KEYS["oct"], public], "PS256", "verify") is public
+
+
+def test_select_key_skips_enc_key_for_signing():
+    assert select_key([_with(KEYS["RSA"], use="enc")], "RS256", "sign") is None
+
+
+def test_select_key_encrypt_public():
+    public = _public(KEYS["RSA"])
+    assert select_key([_with(KEYS["RSA"], use="sig"), public], "RSA-OAEP", "encrypt") is public
+
+
+def test_select_key_decrypt_needs_private():
+    assert select_key([_public(KEYS["RSA"])], "RSA-OAEP", "decrypt") is None
+    assert select_key([KEYS["RSA"]], "RSA-OAEP", "decrypt") is KEYS["RSA"]
+
+
+def test_select_key_rsa1_5():
+    assert select_key([KEYS["RSA"]], "RSA1_5", "encrypt") is KEYS["RSA"]
+
+
+def test_select_key_curve():
+    assert select_key([KEYS["P-256"], KEYS["P-384"]], "ES384", "sign") is KEYS["P-384"]
+
+
+@pytest.mark.parametrize(
+    "alg, operation",
+    [("none", "sign"), ("RS256", "encrypt"), ("RSA-OAEP", "sign"), ("XX256", "verify"), ("RS256", "wrap")],
+)
+def test_select_key_no_match(alg, operation):
+    assert select_key(list(KEYS.values()), alg, operation) is None
 
 
 def _hs256_with_header(header: dict[str, Any], secret: bytes) -> str:

@@ -14,10 +14,13 @@ The format is based on the [KeepAChangeLog] project.
 - [#919]: Add `oic.jose.key_from_native` to load keys from `cryptography` key objects without reading their
   private part, so signing and decryption keys can live in a hardware security module (e.g. via PKCS#11); `alg`
   can restrict such a key to one algorithm
+- [#920]: Add JWT creation and verification (`exp`, `nbf` and `iat` checks), token inspection, `at_hash`/`c_hash`
+  computation and key selection to `oic.jose`
 
 [#917]: https://github.com/CZ-NIC/pyoidc/pull/917
 [#918]: https://github.com/CZ-NIC/pyoidc/pull/918
-[#919]: https://github.com/CZ-NIC/pyoidc/pull/XXX
+[#919]: https://github.com/CZ-NIC/pyoidc/pull/919
+[#920]: https://github.com/CZ-NIC/pyoidc/pull/920
 
 ## 1.8.1 2026-12-07
 
