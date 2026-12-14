@@ -35,6 +35,7 @@ __all__ = [
     "KeyFormatError",
     "KeyNotFound",
     "UnsupportedAlgorithm",
+    "UnsupportedKeyType",
     "create_jwt",
     "decrypt",
     "encrypt",
@@ -148,6 +149,10 @@ class KeyFormatError(JoseError):
     """Key data cannot be loaded or exported."""
 
 
+class UnsupportedKeyType(KeyFormatError):
+    """JWK `kty` is not supported; a JWKS consumer should skip such keys (RFC 7517, Section 5)."""
+
+
 class DecryptionError(JoseError):
     """Decryption failed."""
 
@@ -164,7 +169,9 @@ class _Registry(jws.JWSRegistry):
     """JWS registry with raised size limits and `none`-only security warnings."""
 
     max_header_length = 8 * 1024
-    max_signature_length = 2 * 1024
+    # joserfc checks the base64url segment; this admits ML-DSA-87 signatures (4627 bytes, 6170 encoded, FIPS 204)
+    # ahead of joserfc support for ML-DSA (authlib/joserfc#129)
+    max_signature_length = 8 * 1024
     # joserfc checks the base64url segment; this admits a 1 MiB payload
     max_payload_length = math.ceil(1024 * 1024 * 4 / 3)
 
@@ -263,6 +270,15 @@ class Key:
         """Whether the key is a shared secret, from which AES key wrap keys are derived (OpenID Connect Core 10.2)."""
         return self._from_secret
 
+    def __eq__(self, other: object) -> bool:
+        """Keys are equal when their JWK members, private ones included, and secret origin are equal."""
+        if not isinstance(other, Key):
+            return NotImplemented
+        return self._from_secret == other._from_secret and self._key.dict_value == other._key.dict_value
+
+    def __hash__(self) -> int:
+        return hash(self.thumbprint())
+
     def thumbprint(self) -> str:
         """Return the RFC 7638 SHA-256 thumbprint, base64url encoded."""
         return self._key.thumbprint()
@@ -301,7 +317,7 @@ def key_from_jwk(jwk: dict[str, Any], from_secret: bool = False) -> Key:
     with _importing():
         key_class = _KEY_CLASSES.get(jwk["kty"])
         if key_class is None:
-            raise KeyFormatError("Unsupported key type: {}".format(jwk["kty"]))
+            raise UnsupportedKeyType("Unsupported key type: {}".format(jwk["kty"]))
         return Key(key_class.import_key(jwk), from_secret and key_class is OctKey)
 
 
@@ -388,7 +404,11 @@ def key_from_secret(secret: bytes, use: str | None = None) -> Key:
 
 
 def keys_from_jwks(jwks: dict[str, Any] | str) -> list[Key]:
-    """Load all keys from a JWKS dict or JSON string."""
+    """Load all keys from a JWKS dict or JSON string, skipping keys with an unsupported `kty` (RFC 7517, Section 5).
+
+    Raises:
+        KeyFormatError: `jwks` is not a JWKS, or a key of a supported type fails to load.
+    """
     if isinstance(jwks, str):
         try:
             jwks = json.loads(jwks)
@@ -397,7 +417,13 @@ def keys_from_jwks(jwks: dict[str, Any] | str) -> list[Key]:
     entries = jwks.get("keys") if isinstance(jwks, dict) else None
     if not isinstance(entries, list):
         raise KeyFormatError("JWKS must contain a 'keys' list")
-    return [key_from_jwk(entry) for entry in entries]
+    keys = []
+    for entry in entries:
+        try:
+            keys.append(key_from_jwk(entry))
+        except UnsupportedKeyType:
+            continue
+    return keys
 
 
 def keys_to_jwks(keys: Sequence[Key], private: bool = False) -> dict[str, Any]:

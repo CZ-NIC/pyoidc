@@ -27,6 +27,7 @@ from oic.jose import (
     KeyFormatError,
     KeyNotFound,
     UnsupportedAlgorithm,
+    UnsupportedKeyType,
     _backend,
     _jwe_registry,
     _registry,
@@ -461,7 +462,9 @@ BAD_INPUTS: list[Callable[[], object]] = [
     lambda: keys_from_jwks("not json"),
     lambda: keys_from_jwks("[]"),
     lambda: keys_from_jwks({"keys": "foo"}),
-    lambda: keys_from_jwks({"keys": [{"kty": "foo"}]}),
+    lambda: keys_from_jwks({"keys": [{}]}),
+    lambda: keys_from_jwks({"keys": [{"kty": "RSA"}]}),
+    lambda: keys_from_jwks({"keys": [{"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"}, {"kty": "RSA"}]}),
     lambda: key_from_native(NATIVE_KEYS["RSA"].public_key()),
     lambda: key_from_native(object()),
     lambda: key_from_native(NATIVE_KEYS["RSA"], use="foo"),
@@ -516,8 +519,16 @@ def test_large_token():
 def test_oversized_signature():
     header, payload, signature = sign(PAYLOAD, KEYS["oct"], "HS256").split(".")
     with pytest.raises(JoseError) as exc:
-        verify(".".join([header, payload, signature + "A" * 2048]), [KEYS["oct"]])
+        verify(".".join([header, payload, signature + "A" * 8 * 1024]), [KEYS["oct"]])
     assert exc.type is JoseError
+
+
+@pytest.mark.parametrize("size", [2420, 3309, 4627], ids=["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
+def test_post_quantum_signature_size_accepted(size):
+    # FIPS 204 signature sizes pass the size limit and reach signature verification
+    header, payload, _ = sign(PAYLOAD, KEYS["oct"], "HS256").split(".")
+    with pytest.raises(BadSignature):
+        verify(".".join([header, payload, _b64(b"\0" * size)]), [KEYS["oct"]])
 
 
 def test_oversized_header():
@@ -561,6 +572,19 @@ def test_key_properties():
     key = key_from_jwk(json.loads((BASE_PATH / "data/keys/jwk.json").read_text())["keys"][0])
     assert (key.kid, key.kty, key.use, key.alg) == ("abc", "RSA", "sig", "RS256")
     assert (KEYS["oct"].kid, KEYS["oct"].kty, KEYS["oct"].use, KEYS["oct"].alg) == (None, "oct", None, None)
+
+
+def test_key_equality():
+    rsa = KEYS["RSA"]
+    assert rsa == key_from_jwk(rsa.to_dict(private=True))
+    assert hash(rsa) == hash(key_from_jwk(rsa.to_dict(private=True)))
+    assert rsa != _public(rsa)
+    assert rsa != _with(rsa, kid="other")
+    assert rsa != OTHER_KEYS["RSA"]
+    assert key_from_secret(b"secret") == key_from_secret(b"secret")
+    secret = key_from_secret(b"secret")
+    assert secret != key_from_jwk(secret.to_dict(private=True))
+    assert rsa != rsa.to_dict(private=True)
 
 
 @pytest.mark.parametrize("key_name", ["RSA", "P-256", "P-384", "P-521", "Ed25519", "Ed448"])
@@ -647,6 +671,22 @@ def test_jwks_without_kid():
 def test_jwks_fixture():
     keys = keys_from_jwks((BASE_PATH / "jwks/jwks0.json").read_text())
     assert [key.kid for key in keys] == ["abc"]
+
+
+def test_jwks_skips_unsupported_key_types():
+    # RFC 7517, Section 5: keys of an unknown kty (here post-quantum AKP keys) must not hide the others
+    keys = keys_from_jwks((BASE_PATH / "jwks/jwks_akp.json").read_text())
+    assert [(key.kid, key.kty) for key in keys] == [("rsa", "RSA"), ("ec", "EC")]
+
+
+def test_jwks_of_unsupported_key_types_only():
+    assert keys_from_jwks({"keys": [{"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"}]}) == []
+
+
+def test_key_from_jwk_unsupported_key_type():
+    with pytest.raises(UnsupportedKeyType):
+        key_from_jwk({"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"})
+    assert issubclass(UnsupportedKeyType, KeyFormatError)
 
 
 def test_only_jose_imports_joserfc():

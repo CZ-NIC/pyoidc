@@ -16,11 +16,16 @@ The format is based on the [KeepAChangeLog] project.
   can restrict such a key to one algorithm
 - [#920]: Add JWT creation and verification (`exp`, `nbf` and `iat` checks), token inspection, `at_hash`/`c_hash`
   computation and key selection to `oic.jose`
+- [#921]: Add `oic.utils.keystore.KeyStore`, a per-issuer store of `oic.jose` keys, with remote JWKS fetched by
+  `oic.utils.keystore.JWKSFetcher`; it will replace `oic.utils.keyio.KeyJar`. `oic.jose.Key` instances compare
+  equal when their JWKs are equal and `oic.jose.keys_from_jwks` skips keys of an unsupported `kty` (e.g. post-quantum `AKP`), which
+  `oic.jose.key_from_jwk` rejects with the new `oic.jose.UnsupportedKeyType`
 
 [#917]: https://github.com/CZ-NIC/pyoidc/pull/917
 [#918]: https://github.com/CZ-NIC/pyoidc/pull/918
 [#919]: https://github.com/CZ-NIC/pyoidc/pull/919
 [#920]: https://github.com/CZ-NIC/pyoidc/pull/920
+[#921]: https://github.com/CZ-NIC/pyoidc/pull/921
 
 ## 1.8.1 2026-12-07
 
