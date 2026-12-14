@@ -24,6 +24,8 @@ Getting a copy is simple with Pip_:
    examples/docker
    examples/tls
 
+   migration
+
    contrib/install
    contrib/settings
    contrib/testing

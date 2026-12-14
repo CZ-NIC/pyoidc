@@ -1,0 +1,114 @@
+{
+  "dump": {
+    "": [
+      {
+        "kty": "RSA",
+        "use": "sig",
+        "kid": "rsa-sig",
+        "alg": "RS256",
+        "n": "-r6p9fVv1QdteQwQA0WpHz5grRQX_P_mMoRqosViMA4hJfy-i8ORymQlD1YKwtAA4SX7wG5-H7XuTFgQk5KoHqSi9wckjANCzGgRddqWx5T0lG5kBgSZk1-DTV7lHpek2z2CQFNjYeTWp9DG-wZm_EKRb0tB8O6mUVvMtniLbX8",
+        "e": "AQAB",
+        "d": "lV_0XGREpQHxw4TeHTTolYZRjYpE6CGCf2HHLQStg7dHJBw3X4e4WHvkYAiADKJhg79fBLpORJHbTnvAFEnwAHNwvf6_mD7XpVuHQGNdUT5y_VYZ00a6PLOXqOKOXIXhxvq1cPKpZMuQwC1XbQ1878Iax-KLpgSRlvY_3S6y2FE",
+        "p": "_oG7a9EvQ7eRgSEqppzW7KCwidPjnZTr_ROIZQU33nwkIJ0ElTjMNYKP8DerSuixR9skw2ZY8Q8I1PTBnocHww",
+        "q": "_DdIBBjDFnBAy7W2tU8w04YhtJjitCUxkZesJlK79OejNzMUsDyo0zziDm97Ik7McqZiQiwwbWDCDlU2eIbjlQ"
+      },
+      {
+        "kty": "EC",
+        "use": "sig",
+        "kid": "ec-sig",
+        "crv": "P-256",
+        "x": "jFqdEsf94qM6Z-Z2VBl1xKdl64jnt7JK8b8SCew4W7E",
+        "y": "n8YiM2Gtr-e_jfk7KpPaRpt4qyjDJkmk51IJTGt_0KA",
+        "d": "GTKOKaV2KVGBL9A34ZBUICgvezucyMU-DBuY6hESi1Y"
+      },
+      {
+        "kty": "oct",
+        "use": "sig",
+        "kid": "hmac",
+        "k": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+      },
+      {
+        "kty": "oct",
+        "k": "Y2xpZW50IHNlY3JldA"
+      }
+    ],
+    "https://op.example.com": [
+      {
+        "kty": "RSA",
+        "use": "sig",
+        "kid": "op-rsa",
+        "n": "-r6p9fVv1QdteQwQA0WpHz5grRQX_P_mMoRqosViMA4hJfy-i8ORymQlD1YKwtAA4SX7wG5-H7XuTFgQk5KoHqSi9wckjANCzGgRddqWx5T0lG5kBgSZk1-DTV7lHpek2z2CQFNjYeTWp9DG-wZm_EKRb0tB8O6mUVvMtniLbX8",
+        "e": "AQAB"
+      },
+      {
+        "kty": "EC",
+        "use": "enc",
+        "kid": "op-ec",
+        "crv": "P-256",
+        "x": "jFqdEsf94qM6Z-Z2VBl1xKdl64jnt7JK8b8SCew4W7E",
+        "y": "n8YiM2Gtr-e_jfk7KpPaRpt4qyjDJkmk51IJTGt_0KA"
+      },
+      {
+        "kty": "oct",
+        "use": "sig",
+        "k": "b3Agc2VjcmV0"
+      }
+    ],
+    "https://rp.example.com": [
+      {
+        "kty": "RSA",
+        "kid": "rp-rsa",
+        "n": "-r6p9fVv1QdteQwQA0WpHz5grRQX_P_mMoRqosViMA4hJfy-i8ORymQlD1YKwtAA4SX7wG5-H7XuTFgQk5KoHqSi9wckjANCzGgRddqWx5T0lG5kBgSZk1-DTV7lHpek2z2CQFNjYeTWp9DG-wZm_EKRb0tB8O6mUVvMtniLbX8",
+        "e": "AQAB"
+      }
+    ]
+  },
+  "expected": {
+    "": [
+      {
+        "kid": "rsa-sig",
+        "thumbprint": "a5WWPj242WuaX6b6f1MZzfMQCxI_Q1pEtIaOogRucP4",
+        "private": true
+      },
+      {
+        "kid": "ec-sig",
+        "thumbprint": "kR2limDHTwx_sMDhJfY6uEiZNznUZkV0bJUHgxSqkI8",
+        "private": true
+      },
+      {
+        "kid": "hmac",
+        "thumbprint": "XOBEfwKZzZgziWfq7yZzhEKNQfihBMioCzRbNmqUH0Y",
+        "private": true
+      },
+      {
+        "kid": null,
+        "thumbprint": "wcvrrG45Iz1hcBtOCGTyztyZHDJ0nC5IWcOZ52crU9I",
+        "private": true
+      }
+    ],
+    "https://op.example.com": [
+      {
+        "kid": "op-rsa",
+        "thumbprint": "a5WWPj242WuaX6b6f1MZzfMQCxI_Q1pEtIaOogRucP4",
+        "private": false
+      },
+      {
+        "kid": "op-ec",
+        "thumbprint": "kR2limDHTwx_sMDhJfY6uEiZNznUZkV0bJUHgxSqkI8",
+        "private": false
+      },
+      {
+        "kid": null,
+        "thumbprint": "mAAX58GM-SJvZwu-siUyHe-m-6BLoEsar69wrciXZiI",
+        "private": true
+      }
+    ],
+    "https://rp.example.com": [
+      {
+        "kid": "rp-rsa",
+        "thumbprint": "a5WWPj242WuaX6b6f1MZzfMQCxI_Q1pEtIaOogRucP4",
+        "private": false
+      }
+    ]
+  }
+}
