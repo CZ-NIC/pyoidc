@@ -16,7 +16,7 @@ from freezegun import freeze_time
 from oic.exception import PyoidcError
 from oic.jose import BadSignature, Key, KeyFormatError, key_from_pem, key_from_secret, sign, verify
 from oic.utils import keystore
-from oic.utils.keystore import MAX_JWKS_SIZE, KeyStore, KeyStoreError
+from oic.utils.keystore import MAX_JWKS_SIZE, FetchedJWKS, JWKSFetcher, KeyStore, KeyStoreError
 
 BASE_PATH = Path(__file__).parent
 ISSUER = "https://op.example.com"
@@ -77,6 +77,42 @@ def test_error_hierarchy():
     assert issubclass(KeyStoreError, PyoidcError)
 
 
+def test_options_are_keyword_only():
+    with pytest.raises(TypeError):
+        KeyStore(JWKSFetcher())  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        JWKSFetcher(False)  # type: ignore[misc]
+
+
+def test_fetcher_standalone():
+    fetcher = JWKSFetcher()
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, JWKS_URI, json=_jwks("a"), headers={"ETag": '"v1"'})
+        rsps.add(
+            responses.GET,
+            JWKS_URI,
+            status=304,
+            match=[responses.matchers.header_matcher({"If-None-Match": '"v1"'})],
+        )
+        assert fetcher.fetch(JWKS_URI) == FetchedJWKS(_jwks("a")["keys"], '"v1"')
+        assert fetcher.fetch(JWKS_URI, '"v1"') is None
+
+
+def test_fetcher_rejects_insecure_uri():
+    with pytest.raises(KeyStoreError, match="https"):
+        JWKSFetcher().fetch("http://op.example.com/jwks")
+
+
+def test_custom_fetcher_used():
+    class StaticFetcher(JWKSFetcher):
+        def fetch(self, uri: str, etag: str | None = None) -> FetchedJWKS | None:
+            return FetchedJWKS(_jwks(uri.rsplit("/", 1)[-1])["keys"], None)
+
+    store = KeyStore(fetcher=StaticFetcher())
+    store.add_jwks_uri(ISSUER, "https://op.example.com/static")
+    assert _kids(store.keys(ISSUER)) == ["static"]
+
+
 def test_local_keys_in_input_order():
     store = KeyStore()
     store.add_jwks(ISSUER, {"keys": [_jwk("b"), *JWKS0["keys"], _jwk("a")]})
@@ -90,12 +126,43 @@ def test_local_keys_from_json_string_and_key_objects():
     assert _kids(store.keys(ISSUER)) == ["a", None]
 
 
+def test_add_keys_skips_duplicates():
+    store = KeyStore()
+    store.add_jwks(ISSUER, _jwks("a", "b", "a"))
+    store.add_jwks(ISSUER, _jwks("a"))
+    store.add_keys(ISSUER, [RSA_KEY, RSA_KEY])
+    assert _kids(store.keys(ISSUER)) == ["a", "b", None]
+
+
+def test_add_keys_duplicate_keeps_inactive_state():
+    store = KeyStore()
+    store.add_jwks(ISSUER, _jwks("a"))
+    store.deactivate(ISSUER, "a")
+    store.add_jwks(ISSUER, _jwks("a"))
+    assert store.keys(ISSUER) == []
+    assert _kids(store.keys(ISSUER, include_inactive=True)) == ["a"]
+
+
 def test_local_jwks_skips_invalid_key(caplog):
     store = KeyStore()
     with caplog.at_level(logging.WARNING, logger="oic.utils.keystore"):
-        store.add_jwks(ISSUER, {"keys": [_jwk("a"), {"kty": "foo"}]})
+        store.add_jwks(ISSUER, {"keys": [_jwk("a"), {"kty": "RSA"}]})
     assert _kids(store.keys(ISSUER)) == ["a"]
     assert "Skipping key" in caplog.text
+
+
+def test_jwks_skips_unsupported_key_types_quietly(caplog):
+    store = _remote_store()
+    jwks = json.loads((BASE_PATH / "jwks/jwks_akp.json").read_text())
+    with caplog.at_level(logging.DEBUG, logger="oic.utils.keystore"), responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, JWKS_URI, json=jwks)
+        store.add_jwks("", jwks)
+        store.load_provider_keys("https://rp.example.com", {"jwks": jwks})
+        assert _kids(store.keys(ISSUER)) == ["rsa", "ec"]
+    assert _kids(store.keys("")) == ["rsa", "ec"]
+    assert _kids(store.keys("https://rp.example.com")) == ["rsa", "ec"]
+    assert {record.levelno for record in caplog.records} == {logging.DEBUG}
+    assert "Unsupported key type: AKP" in caplog.text
 
 
 @pytest.mark.parametrize("jwks", ["not json", "[]", {"keys": "not a list"}, {}], ids=["json", "array", "keys", "empty"])
@@ -382,7 +449,7 @@ def test_remote_deeply_nested_body_keeps_keys():
 def test_remote_bad_entry_skipped(caplog):
     store = _remote_store()
     with responses.RequestsMock() as rsps, caplog.at_level(logging.WARNING, logger="oic.utils.keystore"):
-        rsps.add(responses.GET, JWKS_URI, json={"keys": [_jwk("a"), {"kty": "foo", "kid": "b"}, "junk"]})
+        rsps.add(responses.GET, JWKS_URI, json={"keys": [_jwk("a"), {"kty": "RSA", "kid": "b"}, "junk"]})
         assert _kids(store.keys(ISSUER)) == ["a"]
     assert len([record for record in caplog.records if record.levelno == logging.WARNING]) == 2
 
@@ -431,7 +498,7 @@ def test_remote_gzip_oversize_rejected():
 
 @pytest.mark.usefixtures("body_reader")
 def test_remote_deadline_exceeded(monkeypatch):
-    store = _remote_store(timeout=(3, 4))
+    store = _remote_store(fetcher=JWKSFetcher(timeout=(3, 4)))
     clock = itertools.count(step=10)
     monkeypatch.setattr(keystore, "monotonic", lambda: next(clock))
     with responses.RequestsMock() as rsps:
@@ -461,7 +528,7 @@ def test_remote_deadline_slow_drip():
 
     thread = threading.Thread(target=drip, daemon=True)
     thread.start()
-    store = KeyStore(timeout=0.5, allow_insecure_localhost=True)
+    store = KeyStore(fetcher=JWKSFetcher(timeout=0.5, allow_insecure_localhost=True))
     store.add_jwks_uri(ISSUER, "http://localhost:{}/jwks".format(server.getsockname()[1]))
     start = time.monotonic()
     try:
@@ -639,7 +706,7 @@ def test_load_provider_keys_nothing():
 )
 @pytest.mark.usefixtures("no_ca_bundle_env")
 def test_request_arguments(kwargs, verify, timeout):
-    store = _remote_store(**kwargs)
+    store = _remote_store(fetcher=JWKSFetcher(**kwargs))
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, JWKS_URI, json=_jwks("a"))
         store.keys(ISSUER)
@@ -661,7 +728,7 @@ def test_request_arguments(kwargs, verify, timeout):
 )
 @pytest.mark.usefixtures("no_ca_bundle_env")
 def test_localhost(uri, verify):
-    store = KeyStore(verify_ssl=True, allow_insecure_localhost=True)
+    store = KeyStore(fetcher=JWKSFetcher(verify_ssl=True, allow_insecure_localhost=True))
     store.add_jwks_uri(ISSUER, uri)
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, uri, json=_jwks("a"))
@@ -672,7 +739,7 @@ def test_localhost(uri, verify):
 @pytest.mark.parametrize("uri", ["https://localhost:8080/jwks", "https://localhost/jwks"])
 @pytest.mark.usefixtures("no_ca_bundle_env")
 def test_localhost_verified_by_default(uri):
-    store = KeyStore(verify_ssl=True)
+    store = KeyStore(fetcher=JWKSFetcher(verify_ssl=True))
     store.add_jwks_uri(ISSUER, uri)
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, uri, json=_jwks("a"))

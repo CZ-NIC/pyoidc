@@ -1,4 +1,4 @@
-"""Per-issuer store of `oic.jose` keys with remote JWKS fetching."""
+"""Per-issuer store of `oic.jose` keys, with remote JWKS fetched by `JWKSFetcher`."""
 
 import json
 import logging
@@ -12,20 +12,95 @@ from urllib.parse import urlparse
 import requests
 
 from oic.exception import PyoidcError
-from oic.jose import Key, KeyFormatError, key_from_jwk, key_from_secret, keys_to_jwks
+from oic.jose import Key, KeyFormatError, UnsupportedKeyType, key_from_jwk, key_from_secret, keys_to_jwks
 
-__all__ = ["KeyStore", "KeyStoreError"]
+__all__ = ["FetchedJWKS", "JWKSFetcher", "KeyStore", "KeyStoreError"]
 
 logger = logging.getLogger(__name__)
 
 # Minimal interval between refetches of a remote source after a failed fetch or an unknown kid
 REFETCH_INTERVAL = 60
-# Maximal size in bytes of a remote JWKS body
+# Maximal size in bytes of a remote JWKS body, a denial-of-service bound: real JWKS hold a handful of keys, and even
+# ML-DSA-87 public keys (2592 bytes, a JWK of about 3.6 kB) fit about 290 times
 MAX_JWKS_SIZE = 1024 * 1024
 
 
 class KeyStoreError(PyoidcError):
     """Key store operation failed."""
+
+
+@dataclass(frozen=True)
+class FetchedJWKS:
+    """A fetched remote JWKS: its raw `keys` entries and the response ETag."""
+
+    entries: list[Any]
+    etag: str | None
+
+
+class JWKSFetcher:
+    """Fetches remote JWKS over https, bounded in size by `MAX_JWKS_SIZE` and in time by `timeout`.
+
+    Args:
+        verify_ssl: Verify TLS certificates, or a path to a CA bundle.
+        timeout: Timeout in seconds for requests, as for `requests`; a tuple is (connect, read).
+        allow_insecure_localhost: Allow http and skip TLS verification for a URI with hostname `localhost`, even when
+            `verify_ssl` is set.
+    """
+
+    def __init__(
+        self,
+        *,
+        verify_ssl: bool | str = True,
+        timeout: float | tuple[float, float] = 5,
+        allow_insecure_localhost: bool = False,
+    ) -> None:
+        self.verify_ssl = verify_ssl
+        self.timeout = timeout
+        self.allow_insecure_localhost = allow_insecure_localhost
+
+    def check_uri(self, uri: str) -> None:
+        """Raise `KeyStoreError` unless `uri` may be fetched."""
+        self._verify_for(uri)
+
+    def fetch(self, uri: str, etag: str | None = None) -> FetchedJWKS | None:
+        """Fetch the JWKS at `uri`; return None when `etag` is given and the JWKS is not modified.
+
+        Raises:
+            KeyStoreError: The URI is not allowed, the request fails or the response is not a JWKS.
+        """
+        verify = self._verify_for(uri)
+        headers = {"If-None-Match": etag} if etag else {}
+        deadline = monotonic() + (sum(self.timeout) if isinstance(self.timeout, tuple) else self.timeout)
+        try:
+            with requests.get(
+                uri, verify=verify, timeout=self.timeout, headers=headers, allow_redirects=False, stream=True
+            ) as response:
+                if response.status_code == 304:
+                    return None
+                if response.status_code != 200:
+                    raise KeyStoreError(
+                        "Fetching JWKS from {} failed, HTTP status {}".format(uri, response.status_code)
+                    )
+                body = _read_body(response, uri, deadline)
+        except requests.RequestException as exc:
+            raise KeyStoreError("Fetching JWKS from {} failed: {}".format(uri, exc)) from exc
+
+        try:
+            jwks = json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            raise KeyStoreError("Malformed JWKS from {}".format(uri)) from exc
+        entries = jwks.get("keys") if isinstance(jwks, dict) else None
+        if not isinstance(entries, list):
+            raise KeyStoreError("Malformed JWKS from {}".format(uri))
+        return FetchedJWKS(entries, response.headers.get("ETag"))
+
+    def _verify_for(self, uri: str) -> bool | str:
+        """Return the TLS verification setting for `uri`, raising `KeyStoreError` unless it may be fetched."""
+        parsed = urlparse(uri)
+        is_insecure = self.allow_insecure_localhost and parsed.hostname == "localhost"
+        if parsed.scheme not in (("http", "https") if is_insecure else ("https",)):
+            raise KeyStoreError("JWKS URI {} must use https".format(uri))
+        return False if is_insecure else self.verify_ssl
 
 
 @dataclass
@@ -37,7 +112,6 @@ class _Entry:
 @dataclass
 class _RemoteSource:
     uri: str
-    verify: bool | str
     keys: list[_Entry] = field(default_factory=list)
     etag: str | None = None
     fetched_at: float | None = None
@@ -57,28 +131,21 @@ class KeyStore:
     """Keys per issuer; issuer "" holds own keys.
 
     Args:
-        verify_ssl: Verify TLS certificates when fetching remote JWKS.
-        timeout: Timeout in seconds for remote JWKS requests.
+        fetcher: Fetches remote JWKS; a default `JWKSFetcher` when None.
         cache_time: Seconds a fetched remote JWKS is considered fresh.
-        allow_insecure_localhost: Allow http and skip TLS verification for remote JWKS on host `localhost`.
     """
 
-    def __init__(
-        self,
-        verify_ssl: bool | str = True,
-        timeout: float | tuple[float, float] = 5,
-        cache_time: float = 300,
-        allow_insecure_localhost: bool = False,
-    ) -> None:
-        self.verify_ssl = verify_ssl
-        self.timeout = timeout
+    def __init__(self, *, fetcher: JWKSFetcher | None = None, cache_time: float = 300) -> None:
+        self.fetcher = JWKSFetcher() if fetcher is None else fetcher
         self.cache_time = cache_time
-        self.allow_insecure_localhost = allow_insecure_localhost
         self._issuers: dict[str, _IssuerKeys] = {}
 
     def add_keys(self, issuer: str, keys: Iterable[Key]) -> None:
-        """Add local keys for `issuer`."""
-        self._issuer(issuer).local.extend(_Entry(key) for key in keys)
+        """Add local keys for `issuer`; a key equal to one already added is skipped, keeping that one's state."""
+        local = self._issuer(issuer).local
+        for key in keys:
+            if all(entry.key != key for entry in local):
+                local.append(_Entry(key))
 
     def add_jwks(self, issuer: str, jwks: dict[str, Any] | str) -> None:
         """Add own or trusted local keys for `issuer` from a JWKS dict or JSON string.
@@ -106,17 +173,14 @@ class KeyStore:
     def add_jwks_uri(self, issuer: str, uri: str) -> None:
         """Add a remote JWKS source for `issuer`; it is fetched on first use.
 
-        The `uri` must use https. With `allow_insecure_localhost`, a `uri` with hostname `localhost` may use http and
-        is fetched without TLS verification, even when `verify_ssl` is set.
+        Raises:
+            KeyStoreError: The fetcher does not allow `uri`, e.g. it does not use https.
         """
-        parsed = urlparse(uri)
-        is_insecure = self.allow_insecure_localhost and parsed.hostname == "localhost"
-        if parsed.scheme not in (("http", "https") if is_insecure else ("https",)):
-            raise KeyStoreError("JWKS URI {} must use https".format(uri))
+        self.fetcher.check_uri(uri)
         issuer_keys = self._issuer(issuer)
         if any(source.uri == uri for source in issuer_keys.remote):
             return
-        issuer_keys.remote.append(_RemoteSource(uri, False if is_insecure else self.verify_ssl))
+        issuer_keys.remote.append(_RemoteSource(uri))
 
     def load_provider_keys(self, issuer: str, metadata: Mapping[str, Any]) -> None:
         """Add peer keys from provider or client metadata; `jwks` is used only when there is no `jwks_uri`.
@@ -237,38 +301,10 @@ class KeyStore:
         now = time.time()
         source.fetched_at = now
         source.expires_at = now + REFETCH_INTERVAL
-        headers = {"If-None-Match": source.etag} if source.etag else {}
-        deadline = monotonic() + (sum(self.timeout) if isinstance(self.timeout, tuple) else self.timeout)
-        try:
-            with requests.get(
-                source.uri,
-                verify=source.verify,
-                timeout=self.timeout,
-                headers=headers,
-                allow_redirects=False,
-                stream=True,
-            ) as response:
-                if response.status_code == 304:
-                    source.expires_at = now + self.cache_time
-                    return
-                if response.status_code != 200:
-                    raise KeyStoreError(
-                        "Fetching JWKS from {} failed, HTTP status {}".format(source.uri, response.status_code)
-                    )
-                body = _read_body(response, source.uri, deadline)
-        except requests.RequestException as exc:
-            raise KeyStoreError("Fetching JWKS from {} failed: {}".format(source.uri, exc)) from exc
-
-        try:
-            jwks = json.loads(body)
-        except (ValueError, RecursionError) as exc:
-            raise KeyStoreError("Malformed JWKS from {}".format(source.uri)) from exc
-        entries = jwks.get("keys") if isinstance(jwks, dict) else None
-        if not isinstance(entries, list):
-            raise KeyStoreError("Malformed JWKS from {}".format(source.uri))
-
-        source.keys = [_Entry(key) for key in _load_peer_entries(entries, source.uri)]
-        source.etag = response.headers.get("ETag")
+        fetched = self.fetcher.fetch(source.uri, source.etag)
+        if fetched is not None:
+            source.keys = [_Entry(key) for key in _load_peer_entries(fetched.entries, source.uri)]
+            source.etag = fetched.etag
         source.expires_at = now + self.cache_time
 
 
@@ -320,6 +356,9 @@ def _load_entries(entries: list[Any], uri: str) -> list[Key]:
     for entry in entries:
         try:
             keys.append(key_from_jwk(entry))
+        except UnsupportedKeyType as exc:
+            # Expected as JWKS gain new key types (e.g. AKP for post-quantum signatures), so not worth a warning
+            logger.debug("Skipping key from %s: %s", uri, exc)
         except KeyFormatError as exc:
             logger.warning("Skipping key from %s: %s", uri, exc)
     return keys
