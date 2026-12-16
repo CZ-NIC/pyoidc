@@ -43,10 +43,7 @@ class JWT:
         return argv
 
     def pack_key(self, owner="", kid="") -> jose.Key:
-        keys = self.keyjar.keys(owner)
-        if kid:
-            keys = [key for key in keys if key.kid == kid]
-        key = jose.select_key(keys, self.sign_alg, "sign")
+        key = jose.select_key(self.keyjar.keys(owner, kid=kid or None), self.sign_alg, "sign")
         if key is None:
             raise jose.KeyNotFound("kid={}".format(kid))
         return key

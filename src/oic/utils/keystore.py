@@ -199,8 +199,16 @@ class KeyStore:
         elif metadata.get("jwks"):
             self.add_keys(issuer, _load_peer_entries(_jwks_entries(metadata["jwks"], issuer), issuer))
 
-    def keys(self, issuer: str = "", include_inactive: bool = False) -> list[Key]:
-        """Return keys of `issuer`, refetching expired remote sources; a failed fetch is logged and skipped."""
+    def keys(self, issuer: str = "", include_inactive: bool = False, kid: str | None = None) -> list[Key]:
+        """Return keys of `issuer`, refetching expired remote sources; a failed fetch is logged and skipped.
+
+        Args:
+            issuer: Owner of the keys, "" for own keys.
+            include_inactive: Include deactivated keys.
+            kid: Return only keys with this key ID. An unknown kid refetches remote sources not fetched in the last
+                `REFETCH_INTERVAL` seconds. A subclass backed by a store indexed by kid can override this to look the
+                key up directly.
+        """
         issuer_keys = self._find(issuer)
         if issuer_keys is None:
             return []
@@ -208,28 +216,15 @@ class KeyStore:
         for source in issuer_keys.remote:
             if source.fetched_at is None or now >= source.expires_at:
                 self._fetch_or_warn(source)
-        return [entry.key for entry in issuer_keys.entries() if include_inactive or entry.inactive_since is None]
-
-    def key_by_kid(self, issuer: str, kid: str) -> Key | None:
-        """Return the key of `issuer` with `kid`, inactive keys included.
-
-        An unknown kid refetches remote sources not fetched in the last `REFETCH_INTERVAL` seconds.
-        """
-        key = _with_kid(self.keys(issuer, include_inactive=True), kid)
-        issuer_keys = self._find(issuer)
-        if key is not None or issuer_keys is None:
-            return key
-        now = time.time()
-        stale = [
-            source
-            for source in issuer_keys.remote
-            if source.fetched_at is None or now - source.fetched_at >= REFETCH_INTERVAL
-        ]
-        if not stale:
-            return None
-        for source in stale:
-            self._fetch_or_warn(source)
-        return _with_kid([entry.key for entry in issuer_keys.entries()], kid)
+        entries = issuer_keys.entries()
+        if kid is not None:
+            entries = [entry for entry in entries if entry.key.kid == kid]
+            if not entries:
+                for source in issuer_keys.remote:
+                    if source.fetched_at is None or now - source.fetched_at >= REFETCH_INTERVAL:
+                        self._fetch_or_warn(source)
+                entries = [entry for entry in issuer_keys.entries() if entry.key.kid == kid]
+        return [entry.key for entry in entries if include_inactive or entry.inactive_since is None]
 
     def refresh(self, issuer: str, throttled: bool = False) -> None:
         """Refetch all remote sources of `issuer`; raise `KeyStoreError` after trying all if any failed.
@@ -453,10 +448,6 @@ def _int_to_b64(value: int) -> str:
 
 def _matches(key: Key, kid: str | Key) -> bool:
     return key is kid if isinstance(kid, Key) else key.kid == kid
-
-
-def _with_kid(keys: list[Key], kid: str) -> Key | None:
-    return next((key for key in keys if key.kid == kid), None)
 
 
 def _active_since(entries: list[_Entry], cutoff: float) -> list[_Entry]:

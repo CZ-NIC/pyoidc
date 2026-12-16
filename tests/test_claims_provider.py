@@ -54,6 +54,14 @@ class TestClaimsClient:
         assert keys[0] is issuer
         assert own in keys
 
+    def test_verify_keys_longest_issuer(self):
+        short, long = key_from_secret(b"short-secret-short-secret"), key_from_secret(b"long-secret-long-secret")
+        self.cc.keyjar.add_keys("https://example.com/safe", [short])
+        self.cc.keyjar.add_keys("https://example.com/safe_long_issuer", [long])
+        keys = self.cc._verify_keys("https://example.com/safe_long_issuer/claims")
+        assert long in keys
+        assert short not in keys
+
     def test_verify_keys_unknown_issuer(self):
         with pytest.raises(KeyStoreError):
             self.cc._verify_keys("https://other.example.com/claims")

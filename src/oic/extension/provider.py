@@ -221,8 +221,9 @@ class Provider(provider.Provider):
                 status_code="400 Bad Request",
             )
 
-        # Add the client_secret as a symmetric key to the keyjar
-        self.keyjar.add_secret(client_id, client_secret.encode(), use="sig")
+        # Add the client_secret as a symmetric key to the keyjar; public clients have none
+        if client_secret:
+            self.keyjar.add_secret(client_id, client_secret.encode(), use="sig")
 
     @staticmethod
     def verify_correct(cinfo, restrictions):

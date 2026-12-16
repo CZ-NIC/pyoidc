@@ -231,8 +231,10 @@ class ClaimsClient(Client):
         )
 
     def _verify_keys(self, url: str) -> list[Key]:
-        """Return own keys and the keys of the issuer whose identifier prefixes `url`."""
-        owner = next((issuer for issuer in self.keyjar.issuers() if issuer and url.startswith(issuer)), None)
+        """Return own keys and the keys of the issuer with the longest identifier that prefixes `url`."""
+        owner = max(
+            (issuer for issuer in self.keyjar.issuers() if issuer and url.startswith(issuer)), key=len, default=None
+        )
         if owner is None:
             raise KeyStoreError("No keys for '{}'".format(url))
         return [*self.keyjar.keys(owner, include_inactive=True), *self.keyjar.keys("", include_inactive=True)]

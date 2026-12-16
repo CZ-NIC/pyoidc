@@ -257,14 +257,13 @@ class JWSAuthnMethod(ClientAuthnMethod):
         return self.cli.keyjar.keys("")
 
     def get_key_by_kid(self, kid, algorithm):
-        _key = self.cli.keyjar.key_by_kid("", kid)
-        if _key:
-            if jose.select_key([_key], algorithm, "sign") is not None:
-                return _key
-            else:
-                raise NoMatchingKey("Wrong key type")
-        else:
+        _keys = self.cli.keyjar.keys("", kid=kid)
+        if not _keys:
             raise NoMatchingKey("No key with kid:{}".format(kid))
+        _key = jose.select_key(_keys, algorithm, "sign")
+        if _key is None:
+            raise NoMatchingKey("Wrong key type")
+        return _key
 
     def construct(self, cis, request_args=None, http_args=None, **kwargs):  # noqa: C901 # was 16
         """Construct a client assertion and signs it with a key.

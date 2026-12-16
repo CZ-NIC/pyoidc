@@ -334,7 +334,7 @@ class Client(oauth2.Client):
             client_authn_method:
                 Used client authentication method.
             keyjar:
-                Insance od :class:`KeyStore` with client keys.
+                Instance of :class:`KeyStore` with client keys.
             verify_ssl:
                 DEPRECATED
             config:
@@ -431,31 +431,40 @@ class Client(oauth2.Client):
 
         return None
 
-    def request_object_encryption(self, msg, **kwargs):
-        try:
-            encalg = kwargs["request_object_encryption_alg"]
-        except KeyError:
-            try:
-                encalg = self.behaviour["request_object_encryption_alg"]
-            except KeyError:
-                return msg
+    def request_object_encryption(
+        self,
+        msg: str,
+        *,
+        target: str | None = None,
+        request_object_encryption_alg: str | None = None,
+        request_object_encryption_enc: str | None = None,
+        enc_kid: str | None = None,
+        **kwargs,
+    ) -> str:
+        """Encrypt a request object if an encryption algorithm is set.
 
-        try:
-            encenc = kwargs["request_object_encryption_enc"]
-        except KeyError:
-            try:
-                encenc = self.behaviour["request_object_encryption_enc"]
-            except KeyError:
-                raise MissingRequiredAttribute("No request_object_encryption_enc specified") from None
+        Args:
+            msg: The request object.
+            target: Issuer whose key the request object is encrypted with; required when encrypting.
+            request_object_encryption_alg: Key management algorithm, defaults to the client `behaviour`; without
+                one, `msg` is returned unencrypted.
+            request_object_encryption_enc: Content encryption algorithm, defaults to the client `behaviour`.
+            enc_kid: Encrypt with the key of `target` with this kid.
+            kwargs: Ignored, accepted so that callers can pass their keyword arguments through.
 
-        if "target" not in kwargs:
+        Raises:
+            MissingRequiredAttribute: No content encryption algorithm or no `target`.
+        """
+        encalg = request_object_encryption_alg or self.behaviour.get("request_object_encryption_alg")
+        if not encalg:
+            return msg
+        encenc = request_object_encryption_enc or self.behaviour.get("request_object_encryption_enc")
+        if not encenc:
+            raise MissingRequiredAttribute("No request_object_encryption_enc specified")
+        if target is None:
             raise MissingRequiredAttribute("No target specified")
 
-        _keys = self.keyjar.keys(kwargs["target"])
-        _kid = kwargs.get("enc_kid")
-        if _kid:
-            _keys = [key for key in _keys if key.kid == _kid]
-        _key = jose.select_key(_keys, encalg, "encrypt")
+        _key = jose.select_key(self.keyjar.keys(target, kid=enc_kid or None), encalg, "encrypt")
         if _key is None:
             raise jose.KeyNotFound("No encryption key for alg={}".format(encalg))
 
@@ -528,12 +537,12 @@ class Client(oauth2.Client):
             kwargs["request_object_signing_alg"] = alg
 
             if "keys" not in kwargs and alg and alg != "none":
-                _keys = self.keyjar.keys("")
+                # Key preference: the sig_kid argument, then the kid configured for the key type of alg, then any key
                 _kid = kwargs.get("sig_kid")
                 if _kid is None:
-                    _key = jose.select_key(_keys, alg, "sign")
+                    _key = jose.select_key(self.keyjar.keys(""), alg, "sign")
                     _kid = self.kid["sig"].get(_key.kty) if _key else None
-                kwargs["keys"] = [key for key in _keys if key.kid == _kid] if _kid else _keys
+                kwargs["keys"] = self.keyjar.keys("", kid=_kid or None)
 
             _req = make_openid_request(areq, **kwargs)
 

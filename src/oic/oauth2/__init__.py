@@ -281,8 +281,6 @@ class Client(PBase):
             # client uses it for signing
             # Server might also use it for signing which means the
             # client uses it for verifying server signatures
-            if self.keyjar is None:
-                self.keyjar = KeyStore()
             self.keyjar.add_secret("", str(val).encode())
 
     client_secret = property(get_client_secret, set_client_secret)
@@ -1164,9 +1162,6 @@ class Client(PBase):
                     setattr(self, key, val)
 
         if keys:
-            if self.keyjar is None:
-                self.keyjar = KeyStore()
-
             self.keyjar.load_provider_keys(_pcr_issuer, pcr)
 
     def provider_config(

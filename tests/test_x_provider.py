@@ -8,7 +8,12 @@ from jwkest import b64e
 
 from oic import rndstr, unreserved
 from oic.extension.client import Client
-from oic.extension.message import TokenIntrospectionRequest, TokenIntrospectionResponse, TokenRevocationRequest
+from oic.extension.message import (
+    RegistrationRequest,
+    TokenIntrospectionRequest,
+    TokenIntrospectionResponse,
+    TokenRevocationRequest,
+)
 from oic.extension.provider import Provider
 from oic.extension.token import JWTToken
 from oic.oauth2.message import (
@@ -790,3 +795,8 @@ class TestClientBinding(_SessionHelper):
 
         _assert_error(self._token_as_a1b2c3(code, code_verifier=cv), 400, "invalid_grant")
         assert self.provider.sdb[sid]["code_used"] is False
+
+
+def test_load_keys_without_client_secret(provider):
+    provider.load_keys(RegistrationRequest(), "public_client", None)
+    assert provider.keyjar.keys("public_client") == []

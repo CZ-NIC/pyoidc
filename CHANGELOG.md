@@ -36,9 +36,13 @@ The format is based on the [KeepAChangeLog] project.
 - [#923]: A remote JWKS larger than 1 MiB (`MAX_JWKS_SIZE`, after content decoding) or not received within the request `timeout` (summed for a tuple) is a failed fetch
 - [#923]: `key_from_secret` rejects asymmetric key material preceded by whitespace
 - [#923]: `KeyStore` enforces its fetch deadline also against a server that sends the JWKS slowly (with urllib3 2)
-- [#923]: `Message.get_verify_keys` no longer takes the `jwt` argument; `Message.to_jwe` and `Message.from_jwe` take lists of `oic.jose.Key` instead of dicts keyed by key type
+- [#923]: `Message.get_verify_keys` no longer takes the `jwt` argument and its `opponent_id`, `no_kid_issuer` and `trusting` options are keyword-only parameters; `Message.to_jwe` and `Message.from_jwe` take lists of `oic.jose.Key` instead of dicts keyed by key type
+- [#923]: `KeyStore.keys` takes a `kid` filter, replacing `KeyStore.key_by_kid`, so a subclass backed by a kid-indexed store can look keys up directly
+- [#923]: Decrypted JWE content is no longer logged at debug level
 
 ### Fixed
+- [#923]: `oic.extension.provider.Provider` registers a client without a `client_secret` instead of failing
+- [#923]: `ClaimsClient` verifies with the keys of the longest issuer identifier that prefixes the endpoint URL, not the first one found
 - [#923]: The userinfo endpoint answers `400 invalid_request` when it has no key for the client's
   `userinfo_signed_response_alg`, instead of `200` with a broken body
 

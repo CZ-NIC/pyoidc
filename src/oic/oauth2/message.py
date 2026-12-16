@@ -132,19 +132,22 @@ def _peek(txt: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
 def _key_issuers(jso: dict[str, Any], *extra: str | None) -> list[str]:
     """Return the issuers whose keys may verify a JWT with claims `jso`, without duplicates."""
     aud = jso.get("aud", [])
-    candidates = [*extra, jso.get("iss"), *([aud] if isinstance(aud, str) else aud), jso.get("client_id")]
+    audiences = [aud] if isinstance(aud, str) else aud
+    candidates = [*extra, jso.get("iss"), *audiences, jso.get("client_id")]
+    # dict.fromkeys rather than set: keep the order, so keys are tried and remote keys refreshed deterministically
     return [issuer for issuer in dict.fromkeys(candidates) if isinstance(issuer, str)]
 
 
-def _issuer_keys(keyjar: KeyStore, issuer: str, kid: str | None, allowed_kids: list[str] | None) -> list[Key]:
+def _issuer_keys(
+    keyjar: KeyStore, issuer: str, kid: str | None, allowed_kids: Sequence[str | None] | None
+) -> list[Key]:
     """Return verification keys of `issuer`; a kid-less JWT is limited to `allowed_kids` when given."""
     if issuer not in keyjar:
         logger.debug('Issuer "%s" not in keyjar', issuer)
         return []
+    keys = keyjar.keys(issuer, include_inactive=True, kid=kid or None)
     if kid:
-        _key = keyjar.key_by_kid(issuer, kid)
-        return [] if _key is None else [_key]
-    keys = keyjar.keys(issuer, include_inactive=True)
+        return keys
     return [k for k in keys if k.kid in allowed_kids] if allowed_kids else keys
 
 
@@ -480,27 +483,42 @@ class Message(MutableMapping):
         return jose.sign(self.to_json(lev).encode(), signing_key, algorithm, allow_none=allow_none)
 
     def get_verify_keys(
-        self, keyjar: KeyStore, key: list[Key], jso: dict[str, Any], header: dict[str, Any], **kwargs
+        self,
+        keyjar: KeyStore,
+        key: list[Key],
+        jso: dict[str, Any],
+        header: dict[str, Any],
+        *,
+        opponent_id: str | None = None,
+        no_kid_issuer: Mapping[str, Sequence[str | None]] | None = None,
+        trusting: bool = False,
     ) -> list[Key]:
         """Get keys from a key store that can be used to verify a signed JWT.
 
-        :param keyjar: A KeyStore instance
-        :param key: List of keys to start with
-        :param jso: The payload of the JWT, expected to be a dictionary.
-        :param header: The header of the JWT
-        :param kwargs: Other key word arguments
-        :return: list of usable keys
+        Keys are collected from `opponent_id` and the issuers named in the `iss`, `aud` and `client_id` claims; with
+        a `kid` in the header only the key with that kid is taken from each.
+
+        Args:
+            keyjar: Key store to look the keys up in.
+            key: Keys to start with.
+            jso: Claims of the JWT.
+            header: Header of the JWT.
+            opponent_id: Issuer whose keys are tried first, e.g. the client or provider at the other end.
+            no_kid_issuer: For a JWT without a `kid`, maps an issuer to the kids of its keys that may be used; an
+                issuer mapped to an empty list, or not mapped, contributes all its keys.
+            trusting: Register the `jku` header as a JWKS URI of the `iss` issuer.
+
+        Returns:
+            The usable keys, without duplicates.
         """
-        if "iss" in jso and "jku" in header and kwargs.get("trusting"):
+        if trusting and "iss" in jso and "jku" in header:
             keyjar.add_jwks_uri(jso["iss"], header["jku"])
 
-        keys = list(key)
-        no_kid_issuer = kwargs.get("no_kid_issuer", {})
-        for issuer in _key_issuers(jso, kwargs.get("opponent_id")):
-            for _key in _issuer_keys(keyjar, issuer, header.get("kid"), no_kid_issuer.get(issuer)):
-                if all(_key is not known for known in keys):
-                    keys.append(_key)
-        return keys
+        keys = dict.fromkeys(key)
+        no_kid_issuer = no_kid_issuer or {}
+        for issuer in _key_issuers(jso, opponent_id):
+            keys.update(dict.fromkeys(_issuer_keys(keyjar, issuer, header.get("kid"), no_kid_issuer.get(issuer))))
+        return list(keys)
 
     def from_jwt(
         self,
@@ -510,6 +528,12 @@ class Message(MutableMapping):
         keyjar: KeyStore | None = None,
         allow_none: bool = False,
         allow_rsa1_5: bool = False,
+        *,
+        algs: Mapping[str, str] | None = None,
+        sender: str | None = None,
+        opponent_id: str | None = None,
+        no_kid_issuer: Mapping[str, Sequence[str | None]] | None = None,
+        trusting: bool = False,
         **kwargs,
     ):
         """Verify a signed and/or encrypted JWT and then create a class instance from the content.
@@ -521,10 +545,15 @@ class Message(MutableMapping):
         :param keyjar: A KeyStore that might contain the necessary key.
         :param allow_none: Accept an unsigned JWT
         :param allow_rsa1_5: Accept a JWT encrypted with RSA1_5
-        :param kwargs: Extra key word arguments
+        :param algs: Required algorithms: `sign` for the JWS, `encalg` and `encenc` for the JWE
+        :param sender: Issuer whose keys are added to the own keys for decryption and verification
+        :param opponent_id: See :meth:`get_verify_keys`
+        :param no_kid_issuer: See :meth:`get_verify_keys`
+        :param trusting: See :meth:`get_verify_keys`
+        :param kwargs: Ignored, accepted so that callers can pass their keyword arguments through
         :return: A class instance
         """
-        algs = kwargs.get("algs", {})
+        algs = algs or {}
         header, jso = _peek(txt)
         encrypted = False
         if header is not None and jso is None:
@@ -537,13 +566,12 @@ class Message(MutableMapping):
                     raise WrongEncryptionAlgorithm("{} != {}".format(header.get("enc"), algs["encenc"]))
             if keyjar is not None:
                 dkeys = keyjar.keys("", include_inactive=True)
-                if "sender" in kwargs:
-                    dkeys.extend(keyjar.keys(kwargs["sender"], include_inactive=True))
+                if sender is not None:
+                    dkeys.extend(keyjar.keys(sender, include_inactive=True))
             else:
                 dkeys = key or []
 
             txt = jose.decrypt(txt, dkeys, allow_rsa1_5=allow_rsa1_5).decode()
-            logger.debug("decrypted message:%s", txt)
             self.jwe_header = header
             header, jso = _peek(txt)
 
@@ -557,7 +585,18 @@ class Message(MutableMapping):
             logger.debug("Raw JSON: %s", sanitize(jso))
             logger.debug("JWS header: %s", sanitize(header))
             if verify:
-                jso = self._verify_jws(txt, header, jso, key, keyjar, allow_none, **kwargs)
+                jso = self._verify_jws(
+                    txt,
+                    header,
+                    jso,
+                    key,
+                    keyjar,
+                    allow_none,
+                    sender=sender,
+                    opponent_id=opponent_id,
+                    no_kid_issuer=no_kid_issuer,
+                    trusting=trusting,
+                )
             self.jws_header = header
 
         self.jwt = txt
@@ -571,7 +610,11 @@ class Message(MutableMapping):
         key: list[Key] | None,
         keyjar: KeyStore | None,
         allow_none: bool,
-        **kwargs,
+        *,
+        sender: str | None,
+        opponent_id: str | None,
+        no_kid_issuer: Mapping[str, Sequence[str | None]] | None,
+        trusting: bool,
     ) -> dict[str, Any]:
         """Verify the signature of `txt`, refreshing remote keys once on failure, and return its claims."""
         if keyjar is None:
@@ -579,9 +622,11 @@ class Message(MutableMapping):
 
         def _keys() -> list[Key]:
             keys = list(key) if key is not None else keyjar.keys("", include_inactive=True)
-            if "sender" in kwargs:
-                keys.extend(keyjar.keys(kwargs["sender"], include_inactive=True))
-            return self.get_verify_keys(keyjar, keys, jso, header, **kwargs)
+            if sender is not None:
+                keys.extend(keyjar.keys(sender, include_inactive=True))
+            return self.get_verify_keys(
+                keyjar, keys, jso, header, opponent_id=opponent_id, no_kid_issuer=no_kid_issuer, trusting=trusting
+            )
 
         try:
             return json.loads(jose.verify(txt, _keys(), allow_none=allow_none))
@@ -591,7 +636,7 @@ class Message(MutableMapping):
                 raise
         except jose.BadSignature:
             pass
-        issuers = _key_issuers(jso, kwargs.get("opponent_id"), kwargs.get("sender"))
+        issuers = _key_issuers(jso, opponent_id, sender)
         for issuer in issuers:
             try:
                 keyjar.refresh(issuer, throttled=True)
