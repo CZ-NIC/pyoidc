@@ -6,7 +6,7 @@ from oic import rndstr
 from oic.extension.token import JWTToken
 from oic.oauth2 import AuthorizationRequest
 from oic.oic import OpenIDRequest
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import KeyStore
 from oic.utils.sdb import AccessCodeUsed, AuthnEvent, DefaultToken, ExpiredToken, SessionDB
 from oic.utils.session_backend import DictSessionBackend
 
@@ -68,8 +68,6 @@ JWKS = {
             "-9fCEvKfqG571WK6EKpBcxaRrqSU0ekpBvgJx8o3MGlqXWj-Lw0co8N9_"
             "-fo1rYx_8g-wCRrm5zeA5pYJdwdhOBnmKOqw_GsXJEcYeUod1xkcfU",
             "e": "AQAB",
-            "ext": "true",
-            "key_ops": "sign",
             "kty": "RSA",
             "n": "wl0DPln-EFLqr_Ftn6A87wEQAUVbpZsUTN2OCEsJV0nhlvmX3GUzyZx5UXdlM3Dz68PfUWCgfx67Il6sURqWVCnjnU-"
             "_gr3GeDyzedj-lZejnBx-lEy_3j6B98SbcDfkJF6saXnPd7_kgilJT1_g-EVI9ifFB1cxZXHCd2WBeRABSCprAlCglF-YmnU"
@@ -86,7 +84,7 @@ JWKS = {
             "kid": "sign1",
         },
         {
-            "k": b"YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
+            "k": "YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
             "kty": "oct",
             "use": "sig",
         },
@@ -105,9 +103,8 @@ SESSION_INFO = {
 class TestToken:
     @pytest.fixture(autouse=True)
     def create_token(self):
-        kb = KeyBundle(JWKS["keys"])
-        kj = KeyJar()
-        kj.issuer_keys[""] = [kb]
+        kj = KeyStore()
+        kj.add_jwks("", JWKS)
 
         self.access_token = JWTToken(
             "T",
@@ -138,9 +135,8 @@ class TestToken:
 class TestToken2:
     @pytest.fixture(autouse=True)
     def create_token(self):
-        kb = KeyBundle(JWKS["keys"])
-        kj = KeyJar()
-        kj.issuer_keys[""] = [kb]
+        kj = KeyStore()
+        kj.add_jwks("", JWKS)
 
         self.access_token = JWTToken("T", keyjar=kj, iss="https://example.com/as", sign_alg="RS256")
 
@@ -174,9 +170,8 @@ class TestToken2:
 class TestEncToken:
     @pytest.fixture(autouse=True)
     def create_token(self):
-        kb = KeyBundle(JWKS["keys"])
-        kj = KeyJar()
-        kj.issuer_keys[""] = [kb]
+        kj = KeyStore()
+        kj.add_jwks("", JWKS)
 
         self.access_token = JWTToken(
             "T",
@@ -207,9 +202,8 @@ class TestEncToken:
 class TestSessionDB:
     @pytest.fixture(autouse=True)
     def create_sdb(self):
-        kb = KeyBundle(JWKS["keys"])
-        kj = KeyJar()
-        kj.issuer_keys[""] = [kb]
+        kj = KeyStore()
+        kj.add_jwks("", JWKS)
 
         self.sdb = SessionDB(
             "https://example.com/",

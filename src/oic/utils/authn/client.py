@@ -2,10 +2,9 @@ import base64
 import logging
 from urllib.parse import quote_plus
 
-from jwkest import Invalid, MissingKey, as_bytes
-from jwkest.jws import alg2keytype
+from jwkest import as_bytes
 
-from oic import rndstr
+from oic import jose, rndstr
 from oic.exception import FailedAuthentication, MessageException, NotForMe, UnknownAssertionType
 from oic.oauth2 import AccessTokenRequest
 from oic.oauth2.message import (
@@ -16,7 +15,7 @@ from oic.oauth2.message import (
 )
 from oic.oic import DEF_SIGN_ALG, JWT_BEARER
 from oic.oic.message import AuthnToken
-from oic.utils.keyio import check_key_availability
+from oic.utils.keystore import KeyStoreError
 from oic.utils.sanitize import sanitize
 from oic.utils.time_util import utc_time_sans_frac
 
@@ -255,18 +254,16 @@ class JWSAuthnMethod(ClientAuthnMethod):
         return algorithm
 
     def get_signing_key(self, algorithm):
-        return self.cli.keyjar.get_signing_key(alg2keytype(algorithm), alg=algorithm)
+        return self.cli.keyjar.keys("")
 
     def get_key_by_kid(self, kid, algorithm):
-        _key = self.cli.keyjar.get_key_by_kid(kid)
-        if _key:
-            ktype = alg2keytype(algorithm)
-            if _key.kty == ktype:
-                return _key
-            else:
-                raise NoMatchingKey("Wrong key type")
-        else:
+        _keys = self.cli.keyjar.keys("", kid=kid)
+        if not _keys:
             raise NoMatchingKey("No key with kid:{}".format(kid))
+        _key = jose.select_key(_keys, algorithm, "sign")
+        if _key is None:
+            raise NoMatchingKey("Wrong key type")
+        return _key
 
     def construct(self, cis, request_args=None, http_args=None, **kwargs):  # noqa: C901 # was 16
         """Construct a client assertion and signs it with a key.
@@ -293,17 +290,14 @@ class JWSAuthnMethod(ClientAuthnMethod):
         if not algorithm:
             algorithm = self.choose_algorithm(**kwargs)
 
-        ktype = alg2keytype(algorithm)
         try:
             if "kid" in kwargs:
                 signing_key = [self.get_key_by_kid(kwargs["kid"], algorithm)]
-            elif ktype in self.cli.kid["sig"]:
-                try:
-                    signing_key = [self.get_key_by_kid(self.cli.kid["sig"][ktype], algorithm)]
-                except KeyError:
-                    signing_key = self.get_signing_key(algorithm)
             else:
                 signing_key = self.get_signing_key(algorithm)
+                _key = jose.select_key(signing_key, algorithm, "sign")
+                if _key is not None and _key.kty in self.cli.kid["sig"]:
+                    signing_key = [self.get_key_by_kid(self.cli.kid["sig"][_key.kty], algorithm)]
         except NoMatchingKey as err:
             logger.error("%s", sanitize(err))
             raise
@@ -347,7 +341,7 @@ class JWSAuthnMethod(ClientAuthnMethod):
             except KeyError:
                 argv = {}
             bjwt = AuthnToken().from_jwt(areq["client_assertion"], keyjar=self.cli.keyjar, **argv)
-        except (Invalid, MissingKey, MessageException, MissingSigningKey) as err:
+        except (jose.JoseError, KeyStoreError, MessageException, MissingSigningKey) as err:
             logger.info("%s", sanitize(err))
             raise AuthnFailure("Could not verify client_assertion.") from None
 
@@ -371,10 +365,9 @@ class JWSAuthnMethod(ClientAuthnMethod):
         _alg = bjwt.jws_header.get("alg") if getattr(bjwt, "jws_header", None) else None
         if not _alg or _alg == "none":
             raise AuthnFailure("Unsigned client_assertion is not allowed.")
-        _keytype = alg2keytype(_alg)
-        if _keytype == "oct":  # Symmetric key
+        if _alg.startswith("HS"):  # Symmetric key
             authn_method = "client_secret_jwt"
-        elif _keytype in ("RSA", "EC"):
+        elif _alg in jose.ALLOWED_SIGNING_ALGS:
             authn_method = "private_key_jwt"
         else:
             raise AuthnFailure("Unsupported signing algorithm in client_assertion.")
@@ -403,18 +396,12 @@ class ClientSecretJWT(JWSAuthnMethod):
     def choose_algorithm(self, entity="client_secret_jwt", **kwargs):
         return JWSAuthnMethod.choose_algorithm(self, entity, **kwargs)
 
-    def get_signing_key(self, algorithm):
-        return self.cli.keyjar.get_signing_key(alg2keytype(algorithm), alg=algorithm)
-
 
 class PrivateKeyJWT(JWSAuthnMethod):
     """Clients that have registered a public key sign a JWT using that key."""
 
     def choose_algorithm(self, entity="private_key_jwt", **kwargs):
         return JWSAuthnMethod.choose_algorithm(self, entity, **kwargs)
-
-    def get_signing_key(self, algorithm):
-        return self.cli.keyjar.get_signing_key(alg2keytype(algorithm), "", alg=algorithm)
 
 
 CLIENT_AUTHN_METHOD = {
@@ -532,3 +519,20 @@ def verify_client(inst, areq, authn, type_method=TYPE_METHOD):
             pass
 
     return cid
+
+
+def check_key_availability(inst, jwt: str) -> None:
+    """Load the keys of the client that issued `jwt`.
+
+    If the server is restarted it will NOT load keys from jwks_uris for all the clients that has been registered.
+    So this function is there to get a clients keys when needed.
+
+    :param inst: OP instance
+    :param jwt: A JWT that has to be verified
+    """
+    _, claims = jose.peek(jwt)
+    _cid = (claims or {})["iss"]
+    if _cid not in inst.keyjar:
+        cinfo = inst.cdb[_cid]
+        inst.keyjar.add_secret(_cid, cinfo["client_secret"].encode())
+        inst.keyjar.load_provider_keys(_cid, cinfo)

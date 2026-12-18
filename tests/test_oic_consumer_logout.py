@@ -5,6 +5,7 @@ import pytest
 
 from oic import rndstr
 from oic.exception import MessageException
+from oic.jose import key_from_pem
 from oic.oic import AccessTokenResponse
 from oic.oic.consumer import Consumer
 from oic.oic.message import (
@@ -20,7 +21,7 @@ from oic.utils.authn.client import CLIENT_AUTHN_METHOD, verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import AuthzHandling
 from oic.utils.jwt import JWT
-from oic.utils.keyio import KeyBundle, KeyJar, keybundle_from_local_file
+from oic.utils.keystore import KeyStore
 from oic.utils.sdb import session_update
 from oic.utils.session_backend import DictSessionBackend
 from oic.utils.userinfo import UserInfo
@@ -30,15 +31,21 @@ from oic.utils.userinfo import UserInfo
 CLIENT_ID = "client_1"
 ISSUER_ID = "https://example.org"
 
-KC_SYM_S = KeyBundle({"kty": "oct", "key": "abcdefghijklmnop", "use": "sig"})
+SYM_SECRET = b"abcdefghijklmnop"
 
 BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "data/keys"))
-KC_RSA = keybundle_from_local_file(os.path.join(BASE_PATH, "rsa.key"), "rsa", ["ver", "sig"])
+with open(os.path.join(BASE_PATH, "rsa.key"), "rb") as _f:
+    RSA_KEY = key_from_pem(_f.read())
 
-CLIKEYS = KeyJar()
-CLIKEYS[""] = [KC_RSA, KC_SYM_S]
-CLIKEYS[CLIENT_ID] = [KC_RSA, KC_SYM_S]
-CLIKEYS[ISSUER_ID] = [KC_RSA]
+
+def _clikeys() -> KeyStore:
+    keyjar = KeyStore()
+    for issuer in ("", CLIENT_ID):
+        keyjar.add_keys(issuer, [RSA_KEY])
+        keyjar.add_secret(issuer, SYM_SECRET, use="sig")
+    keyjar.add_keys(ISSUER_ID, [RSA_KEY])
+    return keyjar
+
 
 CONFIG = {
     "authz_page": "authz",
@@ -58,10 +65,15 @@ SERVER_INFO = {
     "flows_supported": ["code", "token", "code token"],
 }
 
-SRVKEYS = KeyJar()
-SRVKEYS[""] = [KC_RSA]
-SRVKEYS[CLIENT_ID] = [KC_SYM_S, KC_RSA]
-SRVKEYS[ISSUER_ID] = [KC_SYM_S, KC_RSA]
+
+def _srvkeys() -> KeyStore:
+    keyjar = KeyStore()
+    keyjar.add_keys("", [RSA_KEY])
+    for issuer in (CLIENT_ID, ISSUER_ID):
+        keyjar.add_secret(issuer, SYM_SECRET, use="sig")
+        keyjar.add_keys(issuer, [RSA_KEY])
+    return keyjar
+
 
 CDB = {
     CLIENT_ID: {
@@ -128,7 +140,7 @@ class TestOICConsumerLogout:
         }
 
         self.consumer = Consumer(DictSessionBackend(), CONFIG, client_config, SERVER_INFO)
-        self.consumer.keyjar = CLIKEYS
+        self.consumer.keyjar = _clikeys()
         self.consumer.redirect_uris = ["https://example.com/authz"]
         self.consumer.client_secret = "hemlig"
         self.consumer.secret_type = "basic"
@@ -144,7 +156,7 @@ class TestOICConsumerLogout:
             verify_client,
             SYMKEY,
             urlmap=URLMAP,
-            keyjar=SRVKEYS,
+            keyjar=_srvkeys(),
         )
         self.provider.baseurl = self.provider.name
 
@@ -290,7 +302,7 @@ class TestOICConsumerLogout:
         }
 
         _consumer = Consumer({}, CONFIG, client_config, SERVER_INFO, sso_db={})
-        _consumer.keyjar = CLIKEYS
+        _consumer.keyjar = _clikeys()
         _consumer.redirect_uris = ["https://example.com/authz"]
         _consumer.client_secret = "hemlig"
         _consumer.secret_type = "basic"

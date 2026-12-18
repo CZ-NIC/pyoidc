@@ -23,12 +23,36 @@ The format is based on the [KeepAChangeLog] project.
 - [#922]: Add `KeyStore.dump` and `KeyStore.restore`; `restore` also loads `KeyJar.dump()` output without pyjwkest,
   see the new migration docs
 
+### Changed
+- [#923]: Replace pyjwkest with joserfc; all JOSE operations go through the new `oic.jose` module
+- [#923]: `RSA1_5` is disabled by default; enable it with the `allow_rsa1_5` setting
+- [#923]: Unsigned (`alg=none`) tokens are rejected unless explicitly allowed with `allow_none`; `Message.from_jwt` with `verify=True` also rejects plain JSON
+- [#923]: The default JWE key management algorithm (`enc_alg`) is `RSA-OAEP`
+- [#923]: Public JWK export (`Key.to_dict`, `keys_to_jwks` without `private`) of a symmetric key raises `KeyFormatError` instead of leaking the secret
+- [#923]: Oct JWKs (from `key_from_jwk` or `KeyStore.add_jwks`; peer oct JWKs are skipped) used with `A128KW`/`A192KW`/`A256KW` are raw AES keys per RFC 7518, unlike pyjwkest-based pyoidc which hashed them; secrets (`key_from_secret`, `KeyStore.add_secret`) still derive `sha256(secret)[:n]` per OpenID Connect Core 10.2
+- [#923]: `KeyStore` fetches a `localhost` `jwks_uri` over http or without TLS verification only with `allow_insecure_localhost=True`; `Client` and `Provider` users who need this pass their own `KeyStore(fetcher=JWKSFetcher(allow_insecure_localhost=True))` as `keyjar`
+- [#923]: Peer keys (from a `jwks_uri` or the `jwks` in `KeyStore.load_provider_keys`) skip oct keys and drop private members
+- [#923]: `KeyStore.add_secret` replaces the issuer's previous secret with the same `use`
+- [#923]: A remote JWKS larger than 1 MiB (`MAX_JWKS_SIZE`, after content decoding) or not received within the request `timeout` (summed for a tuple) is a failed fetch
+- [#923]: `key_from_secret` rejects asymmetric key material preceded by whitespace
+- [#923]: `KeyStore` enforces its fetch deadline also against a server that sends the JWKS slowly (with urllib3 2)
+- [#923]: `Message.get_verify_keys` no longer takes the `jwt` argument and its `opponent_id`, `no_kid_issuer` and `trusting` options are keyword-only parameters; `Message.to_jwe` and `Message.from_jwe` take lists of `oic.jose.Key` instead of dicts keyed by key type
+- [#923]: `KeyStore.keys` takes a `kid` filter, replacing `KeyStore.key_by_kid`, so a subclass backed by a kid-indexed store can look keys up directly
+- [#923]: Decrypted JWE content is no longer logged at debug level
+
+### Fixed
+- [#923]: `oic.extension.provider.Provider` registers a client without a `client_secret` instead of failing
+- [#923]: `ClaimsClient` verifies with the keys of the longest issuer identifier that prefixes the endpoint URL, not the first one found
+- [#923]: The userinfo endpoint answers `400 invalid_request` when it has no key for the client's
+  `userinfo_signed_response_alg`, instead of `200` with a broken body
+
 [#917]: https://github.com/CZ-NIC/pyoidc/pull/917
 [#918]: https://github.com/CZ-NIC/pyoidc/pull/918
 [#919]: https://github.com/CZ-NIC/pyoidc/pull/919
 [#920]: https://github.com/CZ-NIC/pyoidc/pull/920
 [#921]: https://github.com/CZ-NIC/pyoidc/pull/921
 [#922]: https://github.com/CZ-NIC/pyoidc/pull/922
+[#923]: https://github.com/CZ-NIC/pyoidc/pull/923
 
 ## 1.8.1 2026-12-07
 

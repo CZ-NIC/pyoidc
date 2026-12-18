@@ -12,6 +12,7 @@ import responses
 
 from oic import rndstr
 from oic.exception import ParameterError
+from oic.jose import key_from_pem
 from oic.oauth2.message import ErrorResponse
 from oic.oic import DEF_SIGN_ALG
 from oic.oic.consumer import Consumer
@@ -22,7 +23,7 @@ from oic.utils.authn.client import verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import AuthzHandling
 from oic.utils.http_util import CookieDealer, Response, SeeOther
-from oic.utils.keyio import KeyBundle, KeyJar, keybundle_from_local_file
+from oic.utils.keystore import KeyStore
 from oic.utils.sdb import DictSessionBackend, session_get
 from oic.utils.userinfo import UserInfo
 
@@ -51,27 +52,21 @@ CLIENT_CONFIG_2 = {"client_id": "client0", "config": {"issuer": SERVER_INFO["iss
 CLIENT_SECRET = "abcdefghijklmnop"
 CLIENT_ID = "client_1"
 
-KC_SYM = KeyBundle(
-    [
-        {"kty": "oct", "key": CLIENT_SECRET, "use": "ver"},
-        {"kty": "oct", "key": CLIENT_SECRET, "use": "sig"},
-    ]
-)
-KC_SYM2 = KeyBundle(
-    [
-        {"kty": "oct", "key": "drickyoughurt", "use": "sig"},
-        {"kty": "oct", "key": "drickyoughurt", "use": "ver"},
-    ]
-)
-
 BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "data/keys"))
-KC_RSA = keybundle_from_local_file(os.path.join(BASE_PATH, "rsa.key"), "RSA", ["ver", "sig"])
+with open(os.path.join(BASE_PATH, "rsa.key"), "rb") as _keyf:
+    RSA_KEY = key_from_pem(_keyf.read())
 
-KEYJAR = KeyJar()
-KEYJAR[CLIENT_ID] = [KC_SYM, KC_RSA]
-KEYJAR["number5"] = [KC_SYM2, KC_RSA]
-KEYJAR[""] = KC_RSA
-KEYJAR["https://connect-op.heroku.com"] = KC_RSA
+
+def _keyjar() -> KeyStore:
+    keyjar = KeyStore()
+    keyjar.add_secret(CLIENT_ID, CLIENT_SECRET.encode(), use="sig")
+    keyjar.add_keys(CLIENT_ID, [RSA_KEY])
+    keyjar.add_secret("number5", b"drickyoughurt", use="sig")
+    keyjar.add_keys("number5", [RSA_KEY])
+    keyjar.add_keys("", [RSA_KEY])
+    keyjar.add_keys("https://connect-op.heroku.com", [RSA_KEY])
+    return keyjar
+
 
 USERDB = {
     "user": {
@@ -178,7 +173,7 @@ class TestProvider:
             verify_client,
             SYMKEY,
             urlmap=URLMAP,
-            keyjar=KEYJAR,
+            keyjar=_keyjar(),
             baseurl="http://localhost:8088",  # use baseurl matching SERVER_INFO endpoints
         )
         self.provider.logout_verify_url = "https://127.0.0.1/logout_verify.html"
@@ -190,12 +185,12 @@ class TestProvider:
             server_info=SERVER_INFO,
         )
         self.cons.behaviour = {"request_object_signing_alg": DEF_SIGN_ALG["openid_request_object"]}
-        self.cons.keyjar[""] = KC_RSA
-        self.cons.keyjar.import_jwks(self.provider.keyjar.export_jwks(), self.cons.issuer)
+        self.cons.keyjar.add_keys("", [RSA_KEY])
+        self.cons.keyjar.add_jwks(self.cons.issuer, self.provider.keyjar.export_jwks())
 
         self.cons2 = Consumer({}, CONSUMER_CONFIG.copy(), CLIENT_CONFIG_2, server_info=SERVER_INFO)
         self.cons2.behaviour = {"request_object_signing_alg": DEF_SIGN_ALG["openid_request_object"]}
-        self.cons2.keyjar[""] = KC_RSA
+        self.cons2.keyjar.add_keys("", [RSA_KEY])
 
     def _code_auth(self):
         state, location = self.cons.begin("openid", "code", path="http://localhost:8087")
@@ -311,16 +306,12 @@ class TestProvider:
         assert jwt_info["client_id"] == "number5"
         assert jwt_info["redirect_uri"] == "https://example.com/post_logout"
 
-    def _sign_id_token(self, id_token):
-        issuer_key = KEYJAR.keys_by_alg_and_usage(issuer=SERVER_INFO["issuer"], alg="RS256", usage="sig")
-        return id_token.to_jwt(key=issuer_key, algorithm="RS256")
-
     def test_end_session_endpoint_with_wrong_cookie(self):
         # Need cookie and ID Token to figure this out
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])  # verify we got valid session
 
-        id_token_hint = self._sign_id_token(id_token)
+        id_token_hint = id_token.to_jwt(key=[RSA_KEY], algorithm="RS256")
         cookie = self._create_cookie("diggins", "number5")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}), cookie=cookie)
@@ -335,7 +326,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = self._sign_id_token(id_token)
+        id_token_hint = id_token.to_jwt(key=[RSA_KEY], algorithm="RS256")
         cookie = self._create_cookie("diggins", "number5")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}), cookie=cookie)
@@ -350,7 +341,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = self._sign_id_token(id_token)
+        id_token_hint = id_token.to_jwt(key=[RSA_KEY], algorithm="RS256")
         # Wrong client_id
         cookie = self._create_cookie("username", "a1b2c3")
 
@@ -395,7 +386,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = self._sign_id_token(id_token)
+        id_token_hint = id_token.to_jwt(key=[RSA_KEY], algorithm="RS256")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}))
 
@@ -413,7 +404,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = id_token.to_jwt(algorithm="none")
+        id_token_hint = id_token.to_jwt(algorithm="none", allow_none=True)
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}))
 
@@ -439,7 +430,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        issuer_key = KEYJAR.keys_by_alg_and_usage(issuer=SERVER_INFO["issuer"], alg="RS256", usage="sig")
+        issuer_key = self.provider.keyjar.keys("https://connect-op.heroku.com")
         id_token_hint = id_token.to_jwt(key=issuer_key, algorithm="RS256")
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}))
 
@@ -457,7 +448,7 @@ class TestProvider:
         id_token = self._auth_with_id_token()
         assert session_get(self.provider.sdb, "sub", id_token["sub"])
 
-        id_token_hint = self._sign_id_token(id_token)
+        id_token_hint = id_token.to_jwt(key=[RSA_KEY], algorithm="RS256")
         cookie = self._create_cookie("username", "number5")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}), cookie=cookie)
@@ -856,7 +847,7 @@ class TestProvider:
         # add another aud and an azp.
         id_token["azp"] = id_token["aud"][0]
         id_token["aud"].append("foobar")
-        id_token_hint = self._sign_id_token(id_token)
+        id_token_hint = id_token.to_jwt(key=[RSA_KEY], algorithm="RS256")
 
         resp = self.provider.end_session_endpoint(urlencode({"id_token_hint": id_token_hint}))
 
@@ -867,7 +858,7 @@ class TestProvider:
         assert session_get(self.provider.sdb, "sub", id_token["sub"])  # verify we got valid session
 
         # add another aud and an azp.
-        id_token_hint = self._sign_id_token(id_token)
+        id_token_hint = id_token.to_jwt(key=[RSA_KEY], algorithm="RS256")
 
         # Mess with the session DB
         _sid = list(self.provider.sdb._db.storage.keys())[0]

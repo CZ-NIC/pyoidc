@@ -1,18 +1,31 @@
+import base64
+import hashlib
 import json
 import os
 import time
 from collections import Counter
-from urllib.parse import parse_qs, urlparse
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
 import responses
-from jwkest.jws import alg2keytype, left_hash
-from jwkest.jwt import JWT
 from requests import Response
 
 from oic.exception import CommunicationError, RegistrationError
+from oic.jose import (
+    BadSignature,
+    Key,
+    KeyNotFound,
+    UnsupportedAlgorithm,
+    key_from_jwk,
+    key_from_pem,
+    key_from_secret,
+    keys_to_jwks,
+    left_hash,
+    peek,
+)
 from oic.oauth2.exception import OtherError
-from oic.oauth2.message import SINGLE_OPTIONAL_STRING, MessageTuple
+from oic.oauth2.message import SINGLE_OPTIONAL_STRING, Message, MessageTuple, WrongEncryptionAlgorithm
 from oic.oic import DEF_SIGN_ALG, Client, Grant, Server, Token, scope2claims
 from oic.oic.message import (
     SCOPE2CLAIMS,
@@ -28,33 +41,42 @@ from oic.oic.message import (
     OIDCMessageFactory,
     OpenIDRequest,
     OpenIDSchema,
+    ProviderConfigurationResponse,
     RefreshAccessTokenRequest,
     RefreshSessionRequest,
     RegistrationRequest,
+    RegistrationResponse,
     UserInfoRequest,
 )
 from oic.utils.authn.client import CLIENT_AUTHN_METHOD
-from oic.utils.keyio import KeyBundle, KeyJar, rsa_load
+from oic.utils.keystore import KeyStore
 from oic.utils.time_util import utc_time_sans_frac
 
 __author__ = "rohe0002"
 
-KC_SYM_S = KeyBundle(
-    {
-        "kty": "oct",
-        "key": b"abcdefghijklmnop",
-        "use": "sig",
-        "alg": "HS256",
-    }
-)
+SYM_KEY = key_from_jwk({**key_from_secret(b"abcdefghijklmnop").to_dict(private=True), "use": "sig", "alg": "HS256"})
 
 BASE_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "data/keys"))
-RSA_KEY = rsa_load(os.path.join(BASE_PATH, "rsa.key"))
-KC_RSA = KeyBundle({"key": RSA_KEY, "kty": "RSA", "use": "sig"})
 
-KEYJ = KeyJar()
-KEYJ[""] = [KC_RSA, KC_SYM_S]
-KEYJ["client_1"] = [KC_RSA, KC_SYM_S]
+
+def _load_key(filename: str, **members: Any) -> Key:
+    with open(os.path.join(BASE_PATH, filename), "rb") as f:
+        return key_from_jwk({**key_from_pem(f.read()).to_dict(private=True), **members})
+
+
+RSA_KEY = _load_key("rsa.key", use="sig")
+PROVIDER_KEY = _load_key("cert.key", kid="provider")
+
+ISSUER = "https://provider.example.com"
+JWKS_URI = "https://provider.example.com/jwks"
+
+
+def _keyjar() -> KeyStore:
+    keyjar = KeyStore()
+    keyjar.add_keys("", [RSA_KEY, SYM_KEY])
+    keyjar.add_keys("client_1", [RSA_KEY, SYM_KEY])
+    return keyjar
+
 
 CLIENT_ID = "client_1"
 IDTOKEN = IdToken(
@@ -87,7 +109,7 @@ class TestClient:
             "https://example.com/check_session"
         )
         self.client.client_secret = "abcdefghijklmnop"
-        self.client.keyjar[""] = KC_RSA
+        self.client.keyjar.add_keys("", [RSA_KEY])
         self.client.behaviour = {"request_object_signing_alg": DEF_SIGN_ALG["openid_request_object"]}
 
     def test_construct_authz_req_with_request_object(self, tmpdir):
@@ -98,8 +120,8 @@ class TestClient:
         local_path = os.path.join(path, p.path.lstrip("/"))
         with open(local_path) as f:
             data = f.read()
-        jwt = JWT().unpack(data)
-        payload = jwt.payload()
+        _, payload = peek(data)
+        assert payload
 
         assert payload["redirect_uri"] == "https://example.com/redirect"
         assert payload["client_id"] == CLIENT_ID
@@ -348,8 +370,7 @@ class TestClient:
     def test_do_check_session_request(self):
         # RSA signing
         alg = "RS256"
-        ktyp = alg2keytype(alg)
-        _sign_key = self.client.keyjar.get_signing_key(ktyp)
+        _sign_key = self.client.keyjar.keys("")
         args = {"id_token": IDTOKEN.to_jwt(key=_sign_key, algorithm=alg)}
         with responses.RequestsMock() as rsps:
             rsps.add(
@@ -374,8 +395,7 @@ class TestClient:
 
         # RSA signing
         alg = "RS256"
-        ktyp = alg2keytype(alg)
-        _sign_key = self.client.keyjar.get_signing_key(ktyp)
+        _sign_key = self.client.keyjar.keys("")
         id_token_jwt = IDTOKEN.to_jwt(key=_sign_key, algorithm=alg)
         args = {
             "id_token_hint": id_token_jwt,
@@ -570,8 +590,8 @@ class TestClient:
         self.client.grant["foo"].code = "access_code"
 
         # Need a proper ID Token
-        self.client.keyjar.add_kb(IDTOKEN["iss"], KC_SYM_S)
-        _sig_key = self.client.keyjar.get_signing_key("oct", IDTOKEN["iss"])
+        self.client.keyjar.add_keys(IDTOKEN["iss"], [SYM_KEY])
+        _sig_key = self.client.keyjar.keys(IDTOKEN["iss"])
         _signed_jwt = IDTOKEN.to_jwt(_sig_key, algorithm="HS256")
 
         resp = AccessTokenResponse(
@@ -617,8 +637,8 @@ class TestClient:
         self.client.grant["foo"].code = "access_code"
 
         # Need a proper ID Token
-        self.client.keyjar.add_kb(IDTOKEN["iss"], KC_SYM_S)
-        _sig_key = self.client.keyjar.get_signing_key("oct", IDTOKEN["iss"])
+        self.client.keyjar.add_keys(IDTOKEN["iss"], [SYM_KEY])
+        _sig_key = self.client.keyjar.keys(IDTOKEN["iss"])
         _signed_jwt = IDTOKEN.to_jwt(_sig_key, algorithm="HS256")
 
         resp = AccessTokenResponse(
@@ -643,8 +663,8 @@ class TestClient:
         self.client.grant["foo"].code = "access_code"
 
         # Need a proper ID Token
-        self.client.keyjar.add_kb(IDTOKEN["iss"], KC_SYM_S)
-        _sig_key = self.client.keyjar.get_signing_key("oct", IDTOKEN["iss"])
+        self.client.keyjar.add_keys(IDTOKEN["iss"], [SYM_KEY])
+        _sig_key = self.client.keyjar.keys(IDTOKEN["iss"])
         _signed_jwt = IDTOKEN.to_jwt(_sig_key, algorithm="HS256")
 
         resp = AccessTokenResponse(
@@ -670,8 +690,8 @@ class TestClient:
         self.client.grant["foo"].code = "access_code"
 
         # Need a proper ID Token
-        self.client.keyjar.add_kb(IDTOKEN["iss"], KC_SYM_S)
-        _sig_key = self.client.keyjar.get_signing_key("oct", IDTOKEN["iss"])
+        self.client.keyjar.add_keys(IDTOKEN["iss"], [SYM_KEY])
+        _sig_key = self.client.keyjar.keys(IDTOKEN["iss"])
         _signed_jwt = IDTOKEN.to_jwt(_sig_key, algorithm="HS256")
 
         resp = AccessTokenResponse(
@@ -698,8 +718,8 @@ class TestClient:
         self,
     ):
         """Should construct end session request using id_token_hint and post_logout_redirect_uri."""
-        self.client.keyjar.add_kb(IDTOKEN["iss"], KC_SYM_S)
-        _sig_key = self.client.keyjar.get_signing_key("oct", IDTOKEN["iss"])
+        self.client.keyjar.add_keys(IDTOKEN["iss"], [SYM_KEY])
+        _sig_key = self.client.keyjar.keys(IDTOKEN["iss"])
         _signed_jwt = IDTOKEN.to_jwt(_sig_key, algorithm="HS256")
 
         args = {
@@ -768,8 +788,7 @@ class TestClient:
         assert h_args == {"headers": {"Content-Type": "application/x-www-form-urlencoded"}}
 
     def test_sign_enc_request(self):
-        KC_RSA_ENC = KeyBundle({"key": RSA_KEY, "kty": "RSA", "use": "enc"})
-        self.client.keyjar["test_provider"] = [KC_RSA_ENC]
+        self.client.keyjar.add_keys("test_provider", [_load_key("cert.key", use="enc")])
 
         request_args = {
             "redirect_uri": self.redirect_uri,
@@ -780,7 +799,7 @@ class TestClient:
 
         kwargs = {
             "request_object_signing_alg": "none",
-            "request_object_encryption_alg": "RSA1_5",
+            "request_object_encryption_alg": "RSA-OAEP",
             "request_object_encryption_enc": "A128CBC-HS256",
             "request_method": "parameter",
             "target": "test_provider",
@@ -788,7 +807,214 @@ class TestClient:
 
         areq = self.client.construct_AuthorizationRequest(request_args=request_args, **kwargs)
 
-        assert areq["request"]
+        assert peek(areq["request"])[0] == {"alg": "RSA-OAEP", "enc": "A128CBC-HS256"}
+
+    def _request_object(self, **kwargs: Any) -> str:
+        request_args = {
+            "redirect_uri": self.redirect_uri,
+            "client_id": self.client.client_id,
+            "scope": "openid",
+            "response_type": "code",
+        }
+        areq = self.client.construct_AuthorizationRequest(
+            request_args=request_args, request_method="parameter", **kwargs
+        )
+        return areq["request"]
+
+    def _add_two_signing_keys(self) -> None:
+        self.client.keyjar.add_keys(
+            "", [_load_key("cert.key", use="sig", kid="first"), _load_key("cert.key", use="sig", kid="second")]
+        )
+
+    def test_request_object_sig_kid(self):
+        self._add_two_signing_keys()
+        token = self._request_object(request_object_signing_alg="RS256", sig_kid="second")
+        assert peek(token)[0]["kid"] == "second"
+
+    def test_request_object_client_kid(self):
+        self._add_two_signing_keys()
+        self.client.kid["sig"]["RSA"] = "second"
+        token = self._request_object(request_object_signing_alg="RS256")
+        assert peek(token)[0]["kid"] == "second"
+
+    def test_request_object_enc_kid(self):
+        self.client.keyjar.add_keys(
+            "test_provider",
+            [_load_key("cert.key", use="enc", kid="enc1"), _load_key("cert.key", use="enc", kid="enc2")],
+        )
+        token = self._request_object(
+            request_object_signing_alg="none",
+            request_object_encryption_alg="RSA-OAEP",
+            request_object_encryption_enc="A128CBC-HS256",
+            target="test_provider",
+            enc_kid="enc2",
+        )
+        assert peek(token)[0]["kid"] == "enc2"
+
+    def test_sign_enc_request_no_encryption_key(self):
+        with pytest.raises(KeyNotFound):
+            self._request_object(
+                request_object_signing_alg="none",
+                request_object_encryption_alg="RSA-OAEP",
+                request_object_encryption_enc="A128CBC-HS256",
+                target="test_provider",
+            )
+
+    def test_sign_enc_request_rsa1_5_not_allowed(self):
+        self.client.keyjar.add_keys("test_provider", [_load_key("cert.key", use="enc")])
+        kwargs = {
+            "request_object_signing_alg": "none",
+            "request_object_encryption_alg": "RSA1_5",
+            "request_object_encryption_enc": "A128CBC-HS256",
+            "request_method": "parameter",
+            "target": "test_provider",
+        }
+
+        with pytest.raises(UnsupportedAlgorithm):
+            self.client.construct_AuthorizationRequest(
+                request_args={"redirect_uri": self.redirect_uri, "scope": "openid", "response_type": "code"}, **kwargs
+            )
+
+    def _id_token(self, **claims: Any) -> IdToken:
+        _now = utc_time_sans_frac()
+        return IdToken(iss=ISSUER, sub="sub", aud=CLIENT_ID, exp=_now + 3600, iat=_now, **claims)
+
+    def _do_access_token_request(self, id_token: str) -> AccessTokenResponse:
+        self.client.provider_info = ProviderConfigurationResponse(issuer=ISSUER)
+        self.client.keyjar.load_provider_keys(ISSUER, {"jwks_uri": JWKS_URI})
+        self.client.grant["state0"] = Grant()
+        self.client.grant["state0"].grant_expiration_time = int(time.time() + 60)
+        self.client.grant["state0"].code = "code"
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+            rsps.add(responses.GET, JWKS_URI, json=keys_to_jwks([PROVIDER_KEY]))
+            rsps.add(
+                responses.POST,
+                "https://example.com/token",
+                json={"token_type": "Bearer", "access_token": "token", "state": "state0", "id_token": id_token},
+            )
+            return self.client.do_access_token_request(state="state0")
+
+    def test_id_token_rs256_from_jwks_uri(self):
+        resp = self._do_access_token_request(self._id_token().to_jwt([PROVIDER_KEY], "RS256"))
+
+        assert resp["id_token"]["sub"] == "sub"
+        assert resp["id_token"].jws_header["alg"] == "RS256"
+
+    def test_id_token_hs256_client_secret(self):
+        resp = self._do_access_token_request(self._id_token().to_jwt([key_from_secret(b"abcdefghijklmnop")], "HS256"))
+
+        assert resp["id_token"].jws_header["alg"] == "HS256"
+
+    def _do_access_token_refresh(self, id_token: str) -> AccessTokenResponse:
+        self.client.provider_info = ProviderConfigurationResponse(issuer=ISSUER)
+        self.client.keyjar.add_keys(ISSUER, [PROVIDER_KEY])
+        self.client.grant["state0"] = Grant()
+        self.client.grant["state0"].tokens.append(
+            Token(AccessTokenResponse(access_token="token", token_type="Bearer", refresh_token="refresh"))
+        )
+        with responses.RequestsMock() as rsps:
+            rsps.add(
+                responses.POST,
+                "https://example.com/token",
+                json={"token_type": "Bearer", "access_token": "token2", "state": "state0", "id_token": id_token},
+            )
+            return self.client.do_access_token_refresh(state="state0")
+
+    def test_id_token_none_from_token_endpoint_registered(self):
+        self.client.registration_response = RegistrationResponse(id_token_signed_response_alg="none")
+        resp = self._do_access_token_request(self._id_token().to_jwt(algorithm="none", allow_none=True))
+
+        assert resp["id_token"].jws_header["alg"] == "none"
+
+    def test_id_token_none_from_token_endpoint_registered_behaviour(self):
+        self.client.behaviour = {"id_token_signed_response_alg": "none"}
+        resp = self._do_access_token_request(self._id_token().to_jwt(algorithm="none", allow_none=True))
+
+        assert resp["id_token"].jws_header["alg"] == "none"
+
+    def test_id_token_none_from_token_endpoint_not_registered(self):
+        with pytest.raises(UnsupportedAlgorithm):
+            self._do_access_token_request(self._id_token().to_jwt(algorithm="none", allow_none=True))
+
+    def test_id_token_none_from_refresh_registered(self):
+        self.client.registration_response = RegistrationResponse(id_token_signed_response_alg="none")
+        resp = self._do_access_token_refresh(self._id_token().to_jwt(algorithm="none", allow_none=True))
+
+        assert resp["id_token"].jws_header["alg"] == "none"
+
+    def test_id_token_none_from_refresh_not_registered(self):
+        with pytest.raises(UnsupportedAlgorithm):
+            self._do_access_token_refresh(self._id_token().to_jwt(algorithm="none", allow_none=True))
+
+    def test_id_token_none_rejected_in_authorization_response(self):
+        self.client.provider_info = ProviderConfigurationResponse(issuer=ISSUER)
+        self.client.keyjar.add_keys(ISSUER, [PROVIDER_KEY])
+        id_token = self._id_token().to_jwt(algorithm="none", allow_none=True)
+        info = urlencode({"id_token": id_token, "access_token": "token", "token_type": "Bearer", "state": "state0"})
+
+        with pytest.raises(UnsupportedAlgorithm):
+            self.client.parse_response(AuthorizationResponse, info=info, sformat="urlencoded")
+
+    def _do_user_info_request(self, token: str) -> OpenIDSchema:
+        self.client.provider_info = ProviderConfigurationResponse(issuer=ISSUER)
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.POST, "https://example.com/userinfo", content_type="application/jwt", body=token)
+            return self.client.do_user_info_request(token="access")
+
+    def _register_userinfo_encryption(self, alg: str) -> Key:
+        self.client.registration_response = RegistrationResponse(
+            userinfo_encrypted_response_alg=alg, userinfo_encrypted_response_enc="A128CBC-HS256"
+        )
+        enc_key = _load_key("cert.key", use="enc")
+        self.client.keyjar.add_keys("", [enc_key])
+        return key_from_jwk(enc_key.to_dict())
+
+    def test_do_user_info_request_encrypted(self):
+        public_key = self._register_userinfo_encryption("RSA-OAEP")
+        token = OpenIDSchema(sub="sub").to_jwe([public_key], "A128CBC-HS256", "RSA-OAEP")
+
+        resp = self._do_user_info_request(token)
+
+        assert resp["sub"] == "sub"
+        assert resp.jwe_header == {"alg": "RSA-OAEP", "enc": "A128CBC-HS256"}
+
+    def test_do_user_info_request_encrypted_client_secret(self):
+        self.client.client_secret = "some_secret"
+        self.client.registration_response = RegistrationResponse(
+            userinfo_encrypted_response_alg="A128KW", userinfo_encrypted_response_enc="A128CBC-HS256"
+        )
+        derived = base64.urlsafe_b64encode(hashlib.sha256(b"some_secret").digest()[:16]).rstrip(b"=").decode()
+        token = OpenIDSchema(sub="sub").to_jwe([key_from_jwk({"kty": "oct", "k": derived})], "A128CBC-HS256", "A128KW")
+
+        assert self._do_user_info_request(token)["sub"] == "sub"
+
+    @pytest.mark.parametrize("alg, enc", [("RSA-OAEP-256", "A128CBC-HS256"), ("RSA-OAEP", "A256GCM")])
+    def test_do_user_info_request_encrypted_wrong_alg(self, alg, enc):
+        public_key = self._register_userinfo_encryption("RSA-OAEP")
+        token = OpenIDSchema(sub="sub").to_jwe([public_key], enc, alg)
+
+        with pytest.raises(WrongEncryptionAlgorithm):
+            self._do_user_info_request(token)
+
+    def test_do_user_info_request_rsa1_5_not_allowed(self):
+        public_key = self._register_userinfo_encryption("RSA1_5")
+        token = OpenIDSchema(sub="sub").to_jwe([public_key], "A128CBC-HS256", "RSA1_5", allow_rsa1_5=True)
+
+        with pytest.raises(UnsupportedAlgorithm):
+            self._do_user_info_request(token)
+
+    def test_do_user_info_request_rsa1_5_allowed(self):
+        public_key = self._register_userinfo_encryption("RSA1_5")
+        token = OpenIDSchema(sub="sub").to_jwe([public_key], "A128CBC-HS256", "RSA1_5", allow_rsa1_5=True)
+        self.client.settings.allow_rsa1_5 = True
+
+        assert self._do_user_info_request(token)["sub"] == "sub"
+
+    def test_do_user_info_request_none_rejected(self):
+        token = OpenIDSchema(sub="sub").to_jwt(algorithm="none", allow_none=True)
+
+        with pytest.raises(UnsupportedAlgorithm):
+            self._do_user_info_request(token)
 
     def test_verify_id_token_reject_wrong_aud(self, monkeypatch):
         issuer = "https://provider.example.com"
@@ -869,7 +1095,7 @@ class TestServer:
     @pytest.fixture(autouse=True)
     def create_server(self):
         self.srv = Server()
-        self.srv.keyjar = KEYJ
+        self.srv.keyjar = _keyjar()
 
     def test_parse_authz_req(self):
         ar = AuthorizationRequest(
@@ -911,7 +1137,7 @@ class TestServer:
             scope=["openid"],
         )
 
-        _keys = self.srv.keyjar.get_verify_key(owner=CLIENT_ID)
+        _keys = self.srv.keyjar.keys(CLIENT_ID)
         _jwt = ar.to_jwt(key=_keys, algorithm="HS256")
 
         req = self.srv.parse_jwt_request(txt=_jwt)
@@ -1040,7 +1266,7 @@ class TestServer:
         assert request["id_token"] == "id_token"
 
     def test_parse_check_session_request(self):
-        csreq = CheckSessionRequest(id_token=IDTOKEN.to_jwt(key=KC_SYM_S.get(alg2keytype("HS256")), algorithm="HS256"))
+        csreq = CheckSessionRequest(id_token=IDTOKEN.to_jwt(key=[SYM_KEY], algorithm="HS256"))
         request = self.srv.parse_check_session_request(query=csreq.to_urlencoded())
         assert isinstance(request, IdToken)
         assert _eq(request.keys(), ["nonce", "sub", "aud", "iss", "exp", "iat"])
@@ -1048,7 +1274,7 @@ class TestServer:
 
     def test_parse_end_session_request(self):
         esreq = EndSessionRequest(
-            id_token=IDTOKEN.to_jwt(key=KC_SYM_S.get(alg2keytype("HS256")), algorithm="HS256"),
+            id_token=IDTOKEN.to_jwt(key=[SYM_KEY], algorithm="HS256"),
             redirect_url="http://example.org/jqauthz",
             state="state0",
         )
@@ -1106,7 +1332,7 @@ class TestServer:
         assert "email" in request["claims"]["userinfo"]
 
     def test_make_id_token(self):
-        self.srv.keyjar["http://oic.example/idp"] = KC_RSA
+        self.srv.keyjar.add_keys("http://oic.example/idp", [RSA_KEY])
 
         session = {"sub": "user0", "client_id": "http://oic.example/rp"}
         issuer = "http://oic.example/idp"
@@ -1114,13 +1340,12 @@ class TestServer:
         _idt = self.srv.make_id_token(session, loa="2", issuer=issuer, code=code, access_token="access_token")
 
         algo = "RS256"
-        ckey = self.srv.keyjar.get_signing_key(alg2keytype(algo), issuer)
-        _signed_jwt = _idt.to_jwt(key=ckey, algorithm="RS256")
+        ckey = self.srv.keyjar.keys(issuer)
+        _signed_jwt = _idt.to_jwt(key=ckey, algorithm=algo)
 
         idt = IdToken().from_jwt(_signed_jwt, keyjar=self.srv.keyjar)
-        _jwt = JWT().unpack(_signed_jwt)
 
-        lha = left_hash(code.encode("utf-8"), func="HS" + _jwt.headers["alg"][-3:])
+        lha = left_hash(code, idt.jws_header["alg"])
         assert lha == idt["c_hash"]
 
         atr = AccessTokenResponse(id_token=_signed_jwt, access_token="access_token", token_type="Bearer")
@@ -1148,11 +1373,11 @@ def test_request_attr_mis_match():
     client.redirect_uris = [redirect_uri]
     client.authorization_endpoint = "http://example.com/authorization"
     client.client_secret = "abcdefghijklmnop"
-    client.keyjar[""] = KC_RSA
+    client.keyjar.add_keys("", [RSA_KEY])
     client.behaviour = {"request_object_signing_alg": DEF_SIGN_ALG["openid_request_object"]}
 
     srv = Server()
-    srv.keyjar = KEYJ
+    srv.keyjar = _keyjar()
 
     areq = client.construct_AuthorizationRequest(
         request_args={
@@ -1175,7 +1400,7 @@ def test_request_attr_mis_match():
 
 def test_request_1():
     srv = Server()
-    srv.keyjar = KEYJ
+    srv.keyjar = _keyjar()
 
     areq = (
         "redirect_uri=https%3A%2F%2Fnode-openid-client.dev%2Fcb&request"
@@ -1194,7 +1419,7 @@ def test_request_1():
 
 def test_request_duplicate_state():
     srv = Server()
-    srv.keyjar = KEYJ
+    srv.keyjar = _keyjar()
 
     areq = (
         "redirect_uri=https%3A%2F%2Fnode-openid-client.dev%2Fcb&state=barf"
@@ -1370,3 +1595,28 @@ def test_fetch_distributed_claims_with_explicit_no_token():
 
     assert _ui["shoe_size"] == 10
     assert _ui["sub"] == "foobar"
+
+
+def test_unpack_aggregated_claims():
+    client = Client(CLIENT_ID, client_authn_method=CLIENT_AUTHN_METHOD)
+    client.keyjar.add_keys("src1", [PROVIDER_KEY])
+    userinfo = OpenIDSchema(
+        sub="foobar",
+        _claim_names={"shoe_size": "src1"},
+        _claim_sources={"src1": {"JWT": Message(shoe_size=11).to_jwt([PROVIDER_KEY], "RS256")}},
+    )
+
+    assert client.unpack_aggregated_claims(userinfo)["shoe_size"] == 11
+
+
+def test_unpack_aggregated_claims_wrong_key():
+    client = Client(CLIENT_ID, client_authn_method=CLIENT_AUTHN_METHOD)
+    client.keyjar.add_keys("src1", [PROVIDER_KEY])
+    userinfo = OpenIDSchema(
+        sub="foobar",
+        _claim_names={"shoe_size": "src1"},
+        _claim_sources={"src1": {"JWT": Message(shoe_size=11).to_jwt([RSA_KEY], "RS256")}},
+    )
+
+    with pytest.raises((BadSignature, KeyNotFound)):
+        client.unpack_aggregated_claims(userinfo)

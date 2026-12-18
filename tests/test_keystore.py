@@ -242,7 +242,7 @@ def test_unknown_issuer():
     store = KeyStore()
     assert store.keys("https://x") == []
     assert "https://x" not in store
-    assert store.key_by_kid("https://x", "a") is None
+    assert store.keys("https://x", kid="a") == []
 
 
 def test_issuers():
@@ -362,7 +362,7 @@ def test_remote_failure_keeps_keys(response, caplog):
         assert len([record for record in caplog.records if record.name == "oic.utils.keystore"]) == 1
         frozen.tick(59)
         assert _kids(store.keys(ISSUER)) == ["a"]
-        assert store.key_by_kid(ISSUER, "x") is None
+        assert store.keys(ISSUER, kid="x") == []
         assert len(rsps.calls) == 2
         frozen.tick(1)
         assert _kids(store.keys(ISSUER)) == ["a"]
@@ -406,7 +406,7 @@ def test_failing_source_alongside_others():
         rsps.add(responses.GET, JWKS_URI, status=500)
         rsps.add(responses.GET, other_uri, json=_jwks("other"))
         assert _kids(store.keys(ISSUER)) == ["local", "other"]
-        assert store.key_by_kid(ISSUER, "local") is not None
+        assert _kids(store.keys(ISSUER, kid="local")) == ["local"]
         assert [key["kid"] for key in store.export_jwks(ISSUER)["keys"]] == ["local", "other"]
         with pytest.raises(KeyStoreError):
             store.refresh(ISSUER)
@@ -559,57 +559,55 @@ def test_remote_strips_peer_private_members():
         ]
 
 
-def test_key_by_kid():
+def test_keys_by_kid():
     store = KeyStore()
     store.add_jwks(ISSUER, _jwks("a", "b"))
-    key = store.key_by_kid(ISSUER, "b")
-    assert key is not None
+    [key] = store.keys(ISSUER, kid="b")
     assert key.kid == "b"
-    assert store.key_by_kid(ISSUER, "c") is None
+    assert store.keys(ISSUER, kid="c") == []
 
 
-def test_key_by_kid_remote_first_use():
+def test_keys_by_kid_remote_first_use():
     store = _remote_store()
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, JWKS_URI, json=_jwks("a"))
-        key = store.key_by_kid(ISSUER, "a")
-        assert key is not None
+        [key] = store.keys(ISSUER, kid="a")
         assert key.kid == "a"
-        assert store.key_by_kid(ISSUER, "x") is None
+        assert store.keys(ISSUER, kid="x") == []
         assert len(rsps.calls) == 1
 
 
-def test_key_by_kid_miss_refetches():
+def test_keys_by_kid_miss_refetches():
     store = _remote_store()
     with freeze_time("2026-01-01") as frozen, responses.RequestsMock() as rsps:
         rsps.add(responses.GET, JWKS_URI, json=_jwks("a"))
         rsps.add(responses.GET, JWKS_URI, json=_jwks("a", "b"))
         store.keys(ISSUER)
         frozen.tick(61)
-        key = store.key_by_kid(ISSUER, "b")
-        assert key is not None
+        [key] = store.keys(ISSUER, kid="b")
         assert key.kid == "b"
         assert len(rsps.calls) == 2
 
 
-def test_key_by_kid_miss_throttled():
+def test_keys_by_kid_miss_throttled():
     store = _remote_store()
     with freeze_time("2026-01-01") as frozen, responses.RequestsMock() as rsps:
         rsps.add(responses.GET, JWKS_URI, json=_jwks("a"))
         rsps.add(responses.GET, JWKS_URI, json=_jwks("a"))
         store.keys(ISSUER)
         frozen.tick(61)
-        assert store.key_by_kid(ISSUER, "x") is None
+        assert store.keys(ISSUER, kid="x") == []
         frozen.tick(30)
-        assert store.key_by_kid(ISSUER, "y") is None
+        assert store.keys(ISSUER, kid="y") == []
         assert len(rsps.calls) == 2
 
 
-def test_key_by_kid_includes_inactive():
+def test_keys_by_kid_inactive():
     store = KeyStore()
     store.add_jwks(ISSUER, _jwks("a"))
     store.deactivate(ISSUER, "a")
-    assert store.key_by_kid(ISSUER, "a") is not None
+    assert store.keys(ISSUER, kid="a") == []
+    assert _kids(store.keys(ISSUER, include_inactive=True, kid="a")) == ["a"]
 
 
 def test_refresh():
@@ -878,8 +876,7 @@ def test_integration_verify():
     store = KeyStore()
     store.add_jwks("", {"keys": [_jwk("sig", private=True)]})
     store.add_jwks(ISSUER, store.export_jwks(""))
-    signing_key = store.key_by_kid("", "sig")
-    assert signing_key is not None
+    [signing_key] = store.keys("", kid="sig")
     token = sign(b"payload", signing_key, "RS256")
     assert verify(token, store.keys(ISSUER), ["RS256"]) == b"payload"
 
@@ -1036,8 +1033,7 @@ def test_load_jwks_file():
 def test_restored_key_interop():
     store = KeyStore()
     store.restore(KEYJAR_DUMP["dump"])
-    signing_key = store.key_by_kid("", "rsa-sig")
-    assert signing_key is not None
+    [signing_key] = store.keys("", kid="rsa-sig")
     public_jwk = _without(KEYJAR_DUMP["dump"][""][0], "d", "p", "q")
     token = sign(b"payload", signing_key, "RS256")
     assert verify(token, [key_from_jwk(public_jwk)], ["RS256"]) == b"payload"

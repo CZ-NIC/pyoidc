@@ -24,7 +24,7 @@ from oic.oauth2.message import (
     RefreshAccessTokenRequest,
 )
 from oic.utils import time_util
-from oic.utils.keyio import KeyBundle
+from oic.utils.settings import OauthClientSettings
 
 __author__ = "rohe0002"
 
@@ -73,6 +73,21 @@ class TestClient:
         self.client.redirect_uris = [self.redirect_uri]
         self.client.authorization_endpoint = self.authorization_endpoint
         self.client.token_endpoint = self.token_endpoint
+
+    def test_set_client_secret(self):
+        self.client.client_secret = "s"
+
+        assert self.client.client_secret == "s"
+        keys = self.client.keyjar.keys("")
+        assert len(keys) == 1
+        assert keys[0].kty == "oct"
+        assert keys[0].to_dict(private=True)["k"] == "cw"
+
+    def test_set_empty_client_secret(self):
+        self.client.client_secret = ""
+
+        assert self.client.client_secret == ""
+        assert self.client.keyjar.keys("") == []
 
     def test_construct_authz_req_no_optional_params(self):
         areq = self.client.construct_AuthorizationRequest(request_args={"response_type": ["code"]})
@@ -583,6 +598,12 @@ class TestClient:
         assert resp["access_token"] == "Token"
 
 
+def test_default_keystore_uses_settings():
+    client = Client(settings=OauthClientSettings(verify_ssl=False, timeout=7))
+    assert client.keyjar.fetcher.verify_ssl is False
+    assert client.keyjar.fetcher.timeout == 7
+
+
 class TestServer:
     @pytest.fixture(autouse=True)
     def create_server(self):
@@ -623,20 +644,10 @@ class TestServer:
             state="cold",
         )
 
-        self.srv.keyjar["foobar"] = KeyBundle(
-            [
-                {"kty": "oct", "key": b"A1B2C3D4", "use": "ver"},
-                {"kty": "oct", "key": b"A1B2C3D4", "use": "sig"},
-            ]
-        )
-        self.srv.keyjar[""] = KeyBundle(
-            [
-                {"kty": "oct", "key": b"A1B2C3D4", "use": "ver"},
-                {"kty": "oct", "key": b"A1B2C3D4", "use": "sig"},
-            ]
-        )
+        self.srv.keyjar.add_secret("foobar", b"A1B2C3D4", use="sig")
+        self.srv.keyjar.add_secret("", b"A1B2C3D4", use="sig")
 
-        keys = self.srv.keyjar.get_signing_key(owner="foobar")
+        keys = self.srv.keyjar.keys("foobar")
         _jwt = ar.to_jwt(key=keys, algorithm="HS256")
 
         req = self.srv.parse_jwt_request(txt=_jwt)

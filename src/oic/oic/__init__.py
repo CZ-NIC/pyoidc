@@ -7,11 +7,9 @@ from json import JSONDecodeError
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
-from jwkest import BadSyntax, as_bytes, jwe, jws, jwt
-from jwkest.jwe import JWE
 from requests import ConnectionError
 
-from oic import oauth2, rndstr
+from oic import jose, oauth2, rndstr
 from oic.exception import (
     AccessDenied,
     AuthnToOld,
@@ -53,7 +51,7 @@ from oic.oic.message import (
 )
 from oic.utils import time_util
 from oic.utils.http_util import Response
-from oic.utils.keyio import KeyJar
+from oic.utils.keystore import KeyStore
 from oic.utils.sanitize import sanitize
 from oic.utils.settings import OicClientSettings, OicServerSettings, PyoidcSettings
 from oic.utils.webfinger import OIC_ISSUER, WebFinger
@@ -138,7 +136,7 @@ def deser_id_token(inst, txt=""):
     if not txt:
         return None
     else:
-        return IdToken().from_jwt(txt, keyjar=inst.keyjar)
+        return IdToken().from_jwt(txt, keyjar=inst.keyjar, allow_rsa1_5=inst.settings.allow_rsa1_5)
 
 
 # -----------------------------------------------------------------------------
@@ -186,7 +184,7 @@ def make_openid_request(
 
     oir = OpenIDRequest(**oir_args)
 
-    return oir.to_jwt(key=keys, algorithm=request_object_signing_alg)
+    return oir.to_jwt(key=keys, algorithm=request_object_signing_alg, allow_none=request_object_signing_alg == "none")
 
 
 class Token(oauth2.Token):
@@ -336,7 +334,7 @@ class Client(oauth2.Client):
             client_authn_method:
                 Used client authentication method.
             keyjar:
-                Insance od :class:`KeyJar` with client keys.
+                Instance of :class:`KeyStore` with client keys.
             verify_ssl:
                 DEPRECATED
             config:
@@ -433,41 +431,44 @@ class Client(oauth2.Client):
 
         return None
 
-    def request_object_encryption(self, msg, **kwargs):
-        try:
-            encalg = kwargs["request_object_encryption_alg"]
-        except KeyError:
-            try:
-                encalg = self.behaviour["request_object_encryption_alg"]
-            except KeyError:
-                return msg
+    def request_object_encryption(
+        self,
+        msg: str,
+        *,
+        target: str | None = None,
+        request_object_encryption_alg: str | None = None,
+        request_object_encryption_enc: str | None = None,
+        enc_kid: str | None = None,
+        **kwargs,
+    ) -> str:
+        """Encrypt a request object if an encryption algorithm is set.
 
-        try:
-            encenc = kwargs["request_object_encryption_enc"]
-        except KeyError:
-            try:
-                encenc = self.behaviour["request_object_encryption_enc"]
-            except KeyError:
-                raise MissingRequiredAttribute("No request_object_encryption_enc specified") from None
+        Args:
+            msg: The request object.
+            target: Issuer whose key the request object is encrypted with; required when encrypting.
+            request_object_encryption_alg: Key management algorithm, defaults to the client `behaviour`; without
+                one, `msg` is returned unencrypted.
+            request_object_encryption_enc: Content encryption algorithm, defaults to the client `behaviour`.
+            enc_kid: Encrypt with the key of `target` with this kid.
+            kwargs: Ignored, accepted so that callers can pass their keyword arguments through.
 
-        _jwe = JWE(msg, alg=encalg, enc=encenc)
-        _kty = jwe.alg2keytype(encalg)
-
-        try:
-            _kid = kwargs["enc_kid"]
-        except KeyError:
-            _kid = ""
-
-        if "target" not in kwargs:
+        Raises:
+            MissingRequiredAttribute: No content encryption algorithm or no `target`.
+        """
+        encalg = request_object_encryption_alg or self.behaviour.get("request_object_encryption_alg")
+        if not encalg:
+            return msg
+        encenc = request_object_encryption_enc or self.behaviour.get("request_object_encryption_enc")
+        if not encenc:
+            raise MissingRequiredAttribute("No request_object_encryption_enc specified")
+        if target is None:
             raise MissingRequiredAttribute("No target specified")
 
-        if _kid:
-            _keys = self.keyjar.get_encrypt_key(_kty, owner=kwargs["target"], kid=_kid)
-            _jwe["kid"] = _kid
-        else:
-            _keys = self.keyjar.get_encrypt_key(_kty, owner=kwargs["target"])
+        _key = jose.select_key(self.keyjar.keys(target, kid=enc_kid or None), encalg, "encrypt")
+        if _key is None:
+            raise jose.KeyNotFound("No encryption key for alg={}".format(encalg))
 
-        return _jwe.encrypt(_keys)
+        return jose.encrypt(msg.encode(), _key, encalg, encenc, allow_rsa1_5=self.settings.allow_rsa1_5)
 
     @staticmethod
     def construct_redirect_uri(**kwargs):
@@ -536,13 +537,12 @@ class Client(oauth2.Client):
             kwargs["request_object_signing_alg"] = alg
 
             if "keys" not in kwargs and alg and alg != "none":
-                _kty = jws.alg2keytype(alg)
-                try:
-                    _kid = kwargs["sig_kid"]
-                except KeyError:
-                    _kid = self.kid["sig"].get(_kty, None)
-
-                kwargs["keys"] = self.keyjar.get_signing_key(_kty, kid=_kid)
+                # Key preference: the sig_kid argument, then the kid configured for the key type of alg, then any key
+                _kid = kwargs.get("sig_kid")
+                if _kid is None:
+                    _key = jose.select_key(self.keyjar.keys(""), alg, "sign")
+                    _kid = self.kid["sig"].get(_key.kty) if _key else None
+                kwargs["keys"] = self.keyjar.keys("", kid=_kid or None)
 
             _req = make_openid_request(areq, **kwargs)
 
@@ -676,6 +676,7 @@ class Client(oauth2.Client):
         authn_method="client_secret_basic",
         **kwargs,
     ):
+        kwargs.setdefault("allow_none", self._unsigned_id_token_registered())
         atr = super().do_access_token_request(
             scope=scope,
             state=state,
@@ -698,6 +699,35 @@ class Client(oauth2.Client):
             except KeyError:
                 pass
         return atr
+
+    def do_access_token_refresh(
+        self,
+        state="",
+        body_type="json",
+        method="POST",
+        request_args=None,
+        extra_args=None,
+        http_args=None,
+        authn_method="",
+        **kwargs,
+    ):
+        kwargs.setdefault("allow_none", self._unsigned_id_token_registered())
+        return super().do_access_token_refresh(
+            state=state,
+            body_type=body_type,
+            method=method,
+            request_args=request_args,
+            extra_args=extra_args,
+            http_args=http_args,
+            authn_method=authn_method,
+            **kwargs,
+        )
+
+    def _unsigned_id_token_registered(self) -> bool:
+        """Return whether the client registered unsigned ID tokens, which are accepted only from the token endpoint."""
+        registration = self.registration_response or RegistrationResponse()
+        alg = registration.get("id_token_signed_response_alg") or self.behaviour.get("id_token_signed_response_alg")
+        return alg == "none"
 
     def do_registration_request(
         self,
@@ -952,11 +982,15 @@ class Client(oauth2.Client):
             res = _schema().from_json(txt=_txt)
         else:
             verify = kwargs.get("verify", True)
+            _algs = self.sign_enc_algs("userinfo")
+            algs = {"encalg": _algs["alg"], "encenc": _algs.get("enc", "A128CBC-HS256")} if "alg" in _algs else {}
             res = _schema().from_jwt(
                 _txt,
                 keyjar=self.keyjar,
                 sender=self.provider_info["issuer"],
                 verify=verify,
+                algs=algs,
+                allow_rsa1_5=self.settings.allow_rsa1_5,
             )
 
         if "error" in res:  # Error response
@@ -1010,7 +1044,9 @@ class Client(oauth2.Client):
         if userinfo["_claim_sources"]:
             for csrc, spec in userinfo["_claim_sources"].items():
                 if "JWT" in spec:
-                    aggregated_claims = Message().from_jwt(spec["JWT"].encode("utf-8"), keyjar=self.keyjar, sender=csrc)
+                    aggregated_claims = Message().from_jwt(
+                        spec["JWT"], keyjar=self.keyjar, sender=csrc, allow_rsa1_5=self.settings.allow_rsa1_5
+                    )
                     claims = [value for value, src in userinfo["_claim_names"].items() if src == csrc]
 
                     if set(claims) != set(aggregated_claims.keys()):
@@ -1247,8 +1283,8 @@ class Client(oauth2.Client):
         :return: A list of uris
         """
         m = hashlib.new("sha256")
-        m.update(as_bytes(self.provider_info["issuer"]))
-        m.update(as_bytes(self.base_url))
+        m.update(self.provider_info["issuer"].encode())
+        m.update(self.base_url.encode())
         return "{}{}/{}".format(self.base_url, request_dir, m.hexdigest())
 
     def create_registration_request(self, **kwargs):
@@ -1309,9 +1345,8 @@ class Client(oauth2.Client):
         headers = {"content-type": "application/json"}
         if registration_token is not None:
             try:
-                token = jwt.JWT()
-                token.unpack(registration_token)
-            except BadSyntax:
+                jose.peek(registration_token)
+            except jose.JoseError:
                 # no JWT
                 registration_token = b64encode(registration_token.encode()).decode()
             finally:
@@ -1428,7 +1463,7 @@ class Server(oauth2.Server):
     def __init__(
         self,
         verify_ssl: bool | None = None,
-        keyjar: KeyJar | None = None,
+        keyjar: KeyStore | None = None,
         client_cert: str | tuple[str, str] | None = None,
         timeout: float | None = None,
         message_factory: type[MessageFactory] = OIDCMessageFactory,
@@ -1566,7 +1601,7 @@ class Server(oauth2.Server):
             self.events.store("Combined Request", _req)
 
         try:
-            _req.verify(keyjar=self.keyjar)
+            _req.verify(keyjar=self.keyjar, allow_rsa1_5=self.settings.allow_rsa1_5)
         except Exception as err:
             if self.events:
                 self.events.store("Exception", err)
@@ -1608,7 +1643,9 @@ class Server(oauth2.Server):
         if sformat == "json":
             request = request_cls().from_json(data)
         elif sformat == "jwt":
-            request = request_cls().from_jwt(data, keyjar=self.keyjar, sender=client_id)
+            request = request_cls().from_jwt(
+                data, keyjar=self.keyjar, sender=client_id, allow_rsa1_5=self.settings.allow_rsa1_5
+            )
         elif sformat == "urlencoded":
             if "?" in data:
                 parts = urlparse(data)
@@ -1622,16 +1659,14 @@ class Server(oauth2.Server):
             raise ParseError("Unknown package format: '{}'".format(sformat), request_cls)
 
         # get the verification keys
+        if not client_id:
+            client_id = request.get("client_id")
         if client_id:
-            keys = self.keyjar.verify_keys(client_id)
+            keys = [*self.keyjar.keys(client_id, include_inactive=True), *self.keyjar.keys("", include_inactive=True)]
             sender = client_id
         else:
-            try:
-                keys = self.keyjar.verify_keys(request["client_id"])
-                sender = request["client_id"]
-            except KeyError:
-                keys = None
-                sender = ""
+            keys = None
+            sender = ""
 
         logger.debug("Found %s verify keys", len(keys or ""))
         if verify:
@@ -1776,14 +1811,12 @@ class Server(oauth2.Server):
             except KeyError:
                 pass
 
-        halg = "HS{}".format(alg[-3:])
-
         if extra_claims is not None:
             _args.update(extra_claims)
-        if code:
-            _args["c_hash"] = jws.left_hash(code.encode("utf-8"), halg)
-        if access_token:
-            _args["at_hash"] = jws.left_hash(access_token.encode("utf-8"), halg)
+        if code and alg != "none":
+            _args["c_hash"] = jose.left_hash(code, alg)
+        if access_token and alg != "none":
+            _args["at_hash"] = jose.left_hash(access_token, alg)
 
         idt = IdToken(
             iss=issuer,

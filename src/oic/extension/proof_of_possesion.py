@@ -3,10 +3,9 @@ import json
 import time
 from urllib.parse import parse_qs, parse_qsl
 
-from jwkest import jws
 from jwkest.jwk import keyrep
-from jwkest.jws import JWS
 
+from oic import jose
 from oic.extension.signed_http_req import SignedHttpRequest, ValidationError
 from oic.oauth2 import error_response
 from oic.oic.message import AccessTokenRequest, AccessTokenResponse
@@ -25,7 +24,7 @@ class PoPProvider(Provider):
         super().__init__(*args, **kwargs)
 
         # mapping from signed pop token to access token in db
-        self.access_tokens: dict[JWS, str] = {}
+        self.access_tokens: dict[str, str] = {}
 
     def token_endpoint(self, request="", authn="", dtype="urlencoded", **kwargs):
         atr = AccessTokenRequest().deserialize(kwargs["request"], dtype)
@@ -46,7 +45,7 @@ class PoPProvider(Provider):
             "nbf": int(time.time()),
             "cnf": {"jwk": pop_key},
         }
-        _jws = JWS(jwt, alg="RS256").sign_compact(self.keyjar.get_signing_key(owner=""))
+        _jws = jose.create_jwt(jwt, jose.select_key(self.keyjar.keys(""), "RS256", "sign"), "RS256")
         self.access_tokens[_jws] = data["access_token"]
 
         atr["access_token"] = _jws
@@ -75,15 +74,18 @@ class PoPProvider(Provider):
         return self._do_user_info(self.access_tokens[access_token], **kwargs)
 
     def _get_client_public_key(self, access_token):
-        _jws = jws.factory(access_token)
-        if _jws:
-            data = _jws.verify_compact(access_token, self.keyjar.get_verify_key(owner=""))
-            try:
-                return keyrep(data["cnf"]["jwk"])
-            except KeyError as err:
-                raise NonPoPTokenError("Could not extract public key as JWK from access token") from err
+        try:
+            _, claims = jose.peek(access_token)
+        except jose.JoseError:
+            claims = None
+        if claims is None:
+            raise NonPoPTokenError("Unsigned access token, maybe not PoP?")
 
-        raise NonPoPTokenError("Unsigned access token, maybe not PoP?")
+        data = json.loads(jose.verify(access_token, self.keyjar.keys("", include_inactive=True)))
+        try:
+            return keyrep(data["cnf"]["jwk"])
+        except KeyError as err:
+            raise NonPoPTokenError("Could not extract public key as JWK from access token") from err
 
     def parse_request(self, environ):
         def rebuild_header_name(environ_key):

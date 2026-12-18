@@ -53,7 +53,7 @@ class OAuthClient(client.Client):
         self.kid = kid
         self.client_prefs = client_prefs
         # Make it the same. Been bitten by this too many times !
-        self.keyjar.verify_ssl = verify_ssl
+        self.keyjar.fetcher.verify_ssl = verify_ssl
 
     def create_authn_request(self, session, acr_value=None, **kwargs):
         assert self.registration_response is not None  # nosec

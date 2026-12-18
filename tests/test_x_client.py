@@ -17,7 +17,7 @@ from oic.utils.authn.client import verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import Implicit
 from oic.utils.http_util import Response
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import KeyStore
 
 __author__ = "roland"
 
@@ -176,8 +176,6 @@ JWKS = {
             "-9fCEvKfqG571WK6EKpBcxaRrqSU0ekpBvgJx8o3MGlqXWj-Lw0co8N9_"
             "-fo1rYx_8g-wCRrm5zeA5pYJdwdhOBnmKOqw_GsXJEcYeUod1xkcfU",
             "e": "AQAB",
-            "ext": "true",
-            "key_ops": "sign",
             "kty": "RSA",
             "n": "wl0DPln-EFLqr_Ftn6A87wEQAUVbpZsUTN2OCEsJV0nhlvmX3GUzyZx5UXdlM3Dz68PfUWCgfx67Il6sURqWVCnjnU-_gr3GeD"
             "yzedj-lZejnBx-lEy_3j6B98SbcDfkJF6saXnPd7_kgilJT1_g-EVI9ifFB1cxZXHCd2WBeRABSCprAlCglF-YmnUeeDs5K32z2ckVj"
@@ -194,7 +192,7 @@ JWKS = {
             "kid": "sign1",
         },
         {
-            "k": b"YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
+            "k": "YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
             "kty": "oct",
             "use": "sig",
         },
@@ -203,9 +201,8 @@ JWKS = {
 
 
 def test_pkce_token():
-    kb = KeyBundle(JWKS["keys"])
-    kj = KeyJar()
-    kj.issuer_keys[""] = [kb]
+    kj = KeyStore()
+    kj.add_jwks("", JWKS)
     constructor = JWTToken(
         "A",
         keyjar=kj,

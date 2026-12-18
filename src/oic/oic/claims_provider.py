@@ -3,13 +3,14 @@ import warnings
 from typing import Any
 
 from oic import rndstr
+from oic.jose import Key
 from oic.oauth2.message import REQUIRED_LIST_OF_STRINGS, SINGLE_OPTIONAL_STRING, SINGLE_REQUIRED_STRING, Message
 from oic.oic import REQUEST2ENDPOINT, RESPONSE2ERROR, Client
 from oic.oic import Server as OicServer
 from oic.oic.message import Claims, OpenIDSchema
 from oic.oic.provider import Endpoint, Provider
 from oic.utils.http_util import Response
-from oic.utils.keyio import KeyJar
+from oic.utils.keystore import JWKSFetcher, KeyStore, KeyStoreError
 from oic.utils.sanitize import sanitize
 from oic.utils.settings import OicClientSettings, OicProviderSettings
 
@@ -88,11 +89,11 @@ class ClaimsServer(Provider):
         )
 
         if keyjar is None:
-            keyjar = KeyJar(verify_ssl=verify_ssl)
+            keyjar = KeyStore(fetcher=JWKSFetcher(verify_ssl=self.settings.verify_ssl, timeout=self.settings.timeout))
 
         for cid, _dic in cdb.items():
             try:
-                keyjar.add_symmetric(cid, _dic["client_secret"], ["sig", "ver"])
+                keyjar.add_secret(cid, _dic["client_secret"].encode(), use="sig")
             except KeyError:
                 pass
 
@@ -102,7 +103,7 @@ class ClaimsServer(Provider):
         self.claims_userinfo_endpoint = ""
 
     def _aggregation(self, info):
-        jwt_key = self.keyjar.get_signing_key()
+        jwt_key = self.keyjar.keys("")
         cresp = UserClaimsResponse(
             jwt=info.to_jwt(key=jwt_key, algorithm="RS256"),
             claims_names=list(info.keys()),
@@ -225,8 +226,18 @@ class ClaimsClient(Client):
             body_type,
             extended=False,
             http_args=http_args,
-            key=self.keyjar.verify_keys(self.keyjar.match_owner(url)),
+            key=self._verify_keys(url),
+            allow_rsa1_5=self.settings.allow_rsa1_5,
         )
+
+    def _verify_keys(self, url: str) -> list[Key]:
+        """Return own keys and the keys of the issuer with the longest identifier that prefixes `url`."""
+        owner = max(
+            (issuer for issuer in self.keyjar.issuers() if issuer and url.startswith(issuer)), key=len, default=None
+        )
+        if owner is None:
+            raise KeyStoreError("No keys for '{}'".format(url))
+        return [*self.keyjar.keys(owner, include_inactive=True), *self.keyjar.keys("", include_inactive=True)]
 
 
 class UserClaimsEndpoint(Endpoint):

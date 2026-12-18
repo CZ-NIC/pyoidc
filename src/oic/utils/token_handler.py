@@ -31,7 +31,7 @@ class TokenHandler:
         :param token_policy: A dictionary of the form
             {'access_token': {<target_id>: {<grant_type>: <lifetime>}},
              'refresh_token': {<target_id>: {<grant_type>: <lifetime>}}}
-        :param keyjar: A oic.utils.keyio.KeyJar instance
+        :param keyjar: A oic.utils.keystore.KeyStore instance
         :param sign_alg: Which signature algorithm to use.
         :return: a TokenHandler instance
         """

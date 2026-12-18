@@ -6,11 +6,7 @@ import time
 import warnings
 from urllib.parse import urlencode, urlparse
 
-from jwkest import jws
-from jwkest.jwe import JWEException
-from jwkest.jwe import factory as JWE_factory
-from jwkest.jwt import JWT
-
+from oic import jose
 from oic.exception import InvalidRequest, IssuerMismatch, MessageException, NotForMe, PyoidcError
 from oic.oauth2 import message
 from oic.oauth2.exception import VerificationError
@@ -261,7 +257,7 @@ def check_char_set(string, allowed):
             raise NotAllowedValue("'{c}' not in the allowed character set")
 
 
-TOKEN_VERIFY_ARGS = ["key", "keyjar", "algs", "sender"]
+TOKEN_VERIFY_ARGS = ["key", "keyjar", "algs", "sender", "allow_none", "allow_rsa1_5"]
 
 
 def verify_id_token(instance, check_hash=False, **kwargs):  # noqa: C901 # was 18
@@ -275,15 +271,25 @@ def verify_id_token(instance, check_hash=False, **kwargs):  # noqa: C901 # was 1
 
     _jws = str(instance["id_token"])
 
-    # It can be encrypted, so try to decrypt first
-    _jwe = JWE_factory(_jws)
-    if _jwe is not None:
-        try:
-            _jws = _jwe.decrypt(keys=kwargs["keyjar"].get_decrypt_key())
-        except JWEException as err:
-            raise VerificationError("Could not decrypt id_token", err) from err
-    _packer = JWT()
-    _body = _packer.unpack(_jws).payload()
+    try:
+        _, _body = jose.peek(_jws)
+        # It can be encrypted, so decrypt first
+        if _body is None:
+            _, _body = jose.peek(
+                jose.decrypt(
+                    _jws,
+                    kwargs["keyjar"].keys("", include_inactive=True),
+                    allow_rsa1_5=kwargs.get("allow_rsa1_5", False),
+                ).decode()
+            )
+    except (jose.DecryptionError, jose.KeyNotFound) as err:
+        raise VerificationError("Could not decrypt id_token", err) from err
+    except jose.UnsupportedAlgorithm:
+        raise
+    except jose.JoseError as err:
+        raise VerificationError("Could not parse id_token", err) from err
+    if _body is None:
+        raise VerificationError("Could not parse id_token")
 
     if "keyjar" in kwargs:
         try:
@@ -292,33 +298,25 @@ def verify_id_token(instance, check_hash=False, **kwargs):  # noqa: C901 # was 1
         except KeyError as err:
             raise MissingRequiredAttribute("iss") from err
 
-    if _jwe is not None:
-        # Use the original encrypted token to set correct headers
-        idt = IdToken().from_jwt(str(instance["id_token"]), **args)
-    else:
-        idt = IdToken().from_jwt(_jws, **args)
+    idt = IdToken().from_jwt(_jws, **args)
     if not idt.verify(**kwargs):
         raise VerificationError("Could not verify id_token", idt)
 
     if check_hash:
         _alg = idt.jws_header["alg"]
+        # none is allowed only for `code` and it needs to be checked by a Client
         if _alg != "none":
-            hfunc = "HS" + _alg[-3:]
-        else:
-            # This is allowed only for `code` and it needs to be checked by a Client
-            hfunc = None
+            if "access_token" in instance:
+                if "at_hash" not in idt:
+                    raise MissingRequiredAttribute("Missing at_hash property", idt)
+                if idt["at_hash"] != jose.left_hash(instance["access_token"], _alg):
+                    raise AtHashError("Failed to verify access_token hash", idt)
 
-        if "access_token" in instance and hfunc is not None:
-            if "at_hash" not in idt:
-                raise MissingRequiredAttribute("Missing at_hash property", idt)
-            if idt["at_hash"] != jws.left_hash(instance["access_token"], hfunc):
-                raise AtHashError("Failed to verify access_token hash", idt)
-
-        if "code" in instance and hfunc is not None:
-            if "c_hash" not in idt:
-                raise MissingRequiredAttribute("Missing c_hash property", idt)
-            if idt["c_hash"] != jws.left_hash(instance["code"], hfunc):
-                raise CHashError("Failed to verify code hash", idt)
+            if "code" in instance:
+                if "c_hash" not in idt:
+                    raise MissingRequiredAttribute("Missing c_hash property", idt)
+                if idt["c_hash"] != jose.left_hash(instance["code"], _alg):
+                    raise CHashError("Failed to verify code hash", idt)
 
     return idt
 
@@ -447,7 +445,7 @@ class AuthorizationRequest(message.AuthorizationRequest):
         super().verify(**kwargs)
 
         args = {}
-        for arg in ["key", "keyjar", "opponent_id", "sender"]:
+        for arg in ["key", "keyjar", "opponent_id", "sender", "allow_none", "allow_rsa1_5"]:
             try:
                 args[arg] = kwargs[arg]
             except KeyError:

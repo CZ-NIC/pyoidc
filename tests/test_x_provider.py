@@ -8,7 +8,12 @@ from jwkest import b64e
 
 from oic import rndstr, unreserved
 from oic.extension.client import Client
-from oic.extension.message import TokenIntrospectionRequest, TokenIntrospectionResponse, TokenRevocationRequest
+from oic.extension.message import (
+    RegistrationRequest,
+    TokenIntrospectionRequest,
+    TokenIntrospectionResponse,
+    TokenRevocationRequest,
+)
 from oic.extension.provider import Provider
 from oic.extension.token import JWTToken
 from oic.oauth2.message import (
@@ -24,7 +29,7 @@ from oic.utils.authn.client import verify_client
 from oic.utils.authn.user import UserAuthnMethod
 from oic.utils.authz import Implicit
 from oic.utils.http_util import Response
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import KeyStore
 from oic.utils.sdb import DefaultToken, SessionDB, lv_pack, lv_unpack
 from oic.utils.session_backend import DictSessionBackend
 
@@ -79,8 +84,6 @@ JWKS = {
             "-9fCEvKfqG571WK6EKpBcxaRrqSU0ekpBvgJx8o3MGlqXWj-Lw0co8N9_"
             "-fo1rYx_8g-wCRrm5zeA5pYJdwdhOBnmKOqw_GsXJEcYeUod1xkcfU",
             "e": "AQAB",
-            "ext": "true",
-            "key_ops": "sign",
             "kty": "RSA",
             "n": "wl0DPln-EFLqr_Ftn6A87wEQAUVbpZsUTN2OCEsJV0nhlvmX3GUzyZx5UXdlM3Dz68PfUWCgfx67Il6sURqWVCnjnU-"
             "_gr3GeDyzedj-lZejnBx-lEy_3j6B98SbcDfkJF6saXnPd7_kgilJT1_g-EVI9ifFB1cxZXHCd2WBeRABSCprAlCglF-YmnU"
@@ -97,7 +100,7 @@ JWKS = {
             "kid": "sign1",
         },
         {
-            "k": b"YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
+            "k": "YTEyZjBlMDgxMGI4YWU4Y2JjZDFiYTFlZTBjYzljNDU3YWM0ZWNiNzhmNmFlYTNkNTY0NzMzYjE",
             "kty": "oct",
             "use": "sig",
         },
@@ -138,9 +141,8 @@ AUTHZ = Implicit()
 
 @pytest.fixture
 def provider():
-    kb = KeyBundle(JWKS["keys"])
-    kj = KeyJar()
-    kj.issuer_keys[""] = [kb]
+    kj = KeyStore()
+    kj.add_jwks("", JWKS)
 
     _sdb = SessionDB(
         "https://example.com/",
@@ -793,3 +795,8 @@ class TestClientBinding(_SessionHelper):
 
         _assert_error(self._token_as_a1b2c3(code, code_verifier=cv), 400, "invalid_grant")
         assert self.provider.sdb[sid]["code_used"] is False
+
+
+def test_load_keys_without_client_secret(provider):
+    provider.load_keys(RegistrationRequest(), "public_client", None)
+    assert provider.keyjar.keys("public_client") == []

@@ -21,7 +21,7 @@ from oic.oic.provider import RegistrationEndpoint, secret
 from oic.utils import restrict
 from oic.utils.authn.client import AuthnFailure, UnknownAuthnMethod, get_client_id, valid_client_info
 from oic.utils.http_util import OAUTH2_NOCACHE_HEADERS, BadRequest, Forbidden, NoContent, Response
-from oic.utils.keyio import KeyBundle, KeyJar
+from oic.utils.keystore import JWKSFetcher, KeyStore
 from oic.utils.sanitize import sanitize
 from oic.utils.sdb import AccessCodeUsed, AuthnEvent
 from oic.utils.time_util import utc_time_sans_frac
@@ -143,9 +143,9 @@ class Provider(provider.Provider):
         self.jwks_uri = jwks_uri
         self.verify_ssl = verify_ssl
         self.scopes.extend(kwargs.get("scopes", []))
-        self.keyjar: KeyJar = keyjar
+        self.keyjar: KeyStore = keyjar
         if self.keyjar is None:
-            self.keyjar = KeyJar(verify_ssl=self.verify_ssl)
+            self.keyjar = KeyStore(fetcher=JWKSFetcher(verify_ssl=self.verify_ssl))
 
         if capabilities:
             self.capabilities = self.provider_features(provider_config=capabilities)
@@ -209,13 +209,7 @@ class Provider(provider.Provider):
 
     def load_keys(self, request, client_id, client_secret):
         try:
-            self.keyjar.load_keys(request, client_id)
-            try:
-                n_keys = len(self.keyjar[client_id])
-                msg = "Found {} keys for client_id={}"
-                logger.debug(msg.format(n_keys, client_id))
-            except KeyError:
-                pass
+            self.keyjar.load_provider_keys(client_id, request)
         except Exception as err:
             msg = "Failed to load client keys: {}"
             logger.error(msg.format(sanitize(request.to_dict())))
@@ -227,17 +221,9 @@ class Provider(provider.Provider):
                 status_code="400 Bad Request",
             )
 
-        # Add the client_secret as a symmetric key to the keyjar
-        _kc = KeyBundle(
-            [
-                {"kty": "oct", "key": client_secret, "use": "ver"},
-                {"kty": "oct", "key": client_secret, "use": "sig"},
-            ]
-        )
-        try:
-            self.keyjar[client_id].append(_kc)
-        except KeyError:
-            self.keyjar[client_id] = [_kc]
+        # Add the client_secret as a symmetric key to the keyjar; public clients have none
+        if client_secret:
+            self.keyjar.add_secret(client_id, client_secret.encode(), use="sig")
 
     @staticmethod
     def verify_correct(cinfo, restrictions):

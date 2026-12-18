@@ -8,6 +8,30 @@ Migrating from KeyJar
 removed in a future release.
 Key state persisted by the old code loads into the new store without pyjwkest installed.
 
+Replacing old calls
+~~~~~~~~~~~~~~~~~~~
+
+* ``KeyJar.add(issuer, url)`` becomes ``KeyStore.add_jwks_uri(issuer, url)``; ``KeyJar.add_kb`` becomes
+  ``KeyStore.add_keys`` or ``KeyStore.add_jwks``.
+* ``KeyStore.add_jwks`` is for own or trusted keys; load peer keys with ``KeyStore.load_provider_keys``, which, like
+  a ``jwks_uri``, skips oct keys and drops private members.
+* Every ``jwks_uri`` must use https; a ``localhost`` one is also TLS-verified unless the ``KeyStore`` is created with
+  ``KeyStore(fetcher=JWKSFetcher(allow_insecure_localhost=True))``; ``Client`` and ``Provider`` users pass such a
+  ``KeyStore`` as ``keyjar``.
+* ``KeyStore.add_secret`` replaces the issuer's previous secret with the same ``use`` instead of adding another one.
+* A remote JWKS larger than 1 MiB (``MAX_JWKS_SIZE``) or not received within the request ``timeout`` is a failed fetch.
+* ``KeyJar.get_signing_key(...)`` becomes ``jose.select_key(store.keys(issuer), alg, "sign")``.
+* ``KeyJar.get_verify_key`` and ``KeyJar.get_issuer_keys`` become ``KeyStore.keys(issuer)``.
+* ``keyjar_init``, ``build_keyjar``, ``rsa_load`` and ``keybundle_from_local_file`` have no direct replacement.
+  Load a PEM key with ``jose.key_from_pem`` (generate new keys with ``cryptography``) and add it with
+  ``KeyStore.add_keys``.
+* jwkest JWS, JWE and JWT classes are replaced by the ``oic.jose`` functions ``sign``, ``verify``, ``encrypt``,
+  ``decrypt``, ``create_jwt`` and ``verify_jwt``.
+* An oct JWK loaded via ``KeyStore.add_jwks`` or ``jose.key_from_jwk`` is now used with ``A128KW``, ``A192KW`` and
+  ``A256KW`` as a raw AES key; add the key with ``KeyStore.add_secret`` instead for a peer that expects the old
+  ``sha256(secret)[:n]`` derivation. Oct JWKs from a ``jwks_uri`` or ``load_provider_keys`` are skipped.
+* ``jose.key_from_secret`` rejects asymmetric key material even when preceded by whitespace.
+
 Restoring an old dump
 ~~~~~~~~~~~~~~~~~~~~~
 
