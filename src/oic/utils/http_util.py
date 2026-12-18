@@ -8,8 +8,6 @@ from http import client
 from http.cookies import SimpleCookie
 from urllib.parse import quote
 
-from jwkest import as_unicode
-
 from oic import rndstr
 from oic.exception import ImproperlyConfigured, UnsupportedMethod
 from oic.utils import time_util
@@ -511,7 +509,7 @@ def extract_from_request(environ, kwargs=None):
         pass
     if not request:
         try:
-            request = as_unicode(get_post(environ))
+            request = get_post(environ)
         except KeyError:
             pass
     kwargs["request"] = request

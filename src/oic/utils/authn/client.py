@@ -2,8 +2,6 @@ import base64
 import logging
 from urllib.parse import quote_plus
 
-from jwkest import as_bytes
-
 from oic import jose, rndstr
 from oic.exception import FailedAuthentication, MessageException, NotForMe, UnknownAssertionType
 from oic.oauth2 import AccessTokenRequest
@@ -440,10 +438,6 @@ def get_client_id(cdb, req, authn):
     elif authn.startswith("Basic "):
         logger.debug("Basic auth")
         (_id, _secret) = base64.b64decode(authn[6:].encode("utf-8")).decode("utf-8").split(":")
-        # Either as string or encoded
-        if _id not in cdb:
-            _bid = as_bytes(_id)
-            _id = _bid
     elif authn[:6].lower() == "bearer":
         logger.debug("Bearer auth")
         _token = authn[7:]

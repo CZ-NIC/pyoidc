@@ -39,12 +39,16 @@ The format is based on the [KeepAChangeLog] project.
 - [#923]: `Message.get_verify_keys` no longer takes the `jwt` argument and its `opponent_id`, `no_kid_issuer` and `trusting` options are keyword-only parameters; `Message.to_jwe` and `Message.from_jwe` take lists of `oic.jose.Key` instead of dicts keyed by key type
 - [#923]: `KeyStore.keys` takes a `kid` filter, replacing `KeyStore.key_by_kid`, so a subclass backed by a kid-indexed store can look keys up directly
 - [#923]: Decrypted JWE content is no longer logged at debug level
+- [#924]: `PopJWT` and `SignedHttpRequest` take `oic.jose.Key` instances; `PopJWT` no longer takes `jwe`
+- [#924]: `PoPClient` rejects RSA key sizes below 2048 bits with `ValueError`
+- [#924]: `get_client_id` no longer retries HTTP Basic client ids as `bytes` keys of the client database; it always returns a `str`
 
 ### Fixed
 - [#923]: `oic.extension.provider.Provider` registers a client without a `client_secret` instead of failing
 - [#923]: `ClaimsClient` verifies with the keys of the longest issuer identifier that prefixes the endpoint URL, not the first one found
 - [#923]: The userinfo endpoint answers `400 invalid_request` when it has no key for the client's
   `userinfo_signed_response_alg`, instead of `200` with a broken body
+- [#924]: `PoPProvider.userinfo_endpoint` accepts a request without a body, e.g. a GET with the token in the `Authorization` header, instead of failing with `KeyError`
 
 [#917]: https://github.com/CZ-NIC/pyoidc/pull/917
 [#918]: https://github.com/CZ-NIC/pyoidc/pull/918
@@ -53,6 +57,7 @@ The format is based on the [KeepAChangeLog] project.
 [#921]: https://github.com/CZ-NIC/pyoidc/pull/921
 [#922]: https://github.com/CZ-NIC/pyoidc/pull/922
 [#923]: https://github.com/CZ-NIC/pyoidc/pull/923
+[#924]: https://github.com/CZ-NIC/pyoidc/pull/924
 
 ## 1.8.1 2026-12-07
 

@@ -1,9 +1,9 @@
 import hashlib
 import json
 from base64 import urlsafe_b64encode
+from typing import Any
 
-from jwkest import JWKESTException, jws
-from jwkest.jws import JWS
+from oic import jose
 
 
 class ValidationError(Exception):
@@ -87,11 +87,11 @@ PARAM_ARGS = {
 
 
 class SignedHttpRequest:
-    def __init__(self, key):
+    def __init__(self, key: jose.Key) -> None:
         self.key = key
 
-    def sign(self, alg, **kwargs):
-        http_json = {}
+    def sign(self, alg: str, **kwargs: Any) -> str:
+        http_json: dict[str, Any] = {}
         hash_size = get_hash_size(alg)
 
         for arg, (key, func) in SIMPLE_OPER.items():
@@ -117,21 +117,21 @@ class SignedHttpRequest:
         if not http_json:
             raise ValueError("No data to sign")
 
-        jws = JWS(json.dumps(http_json), alg=alg, typ="pop")
-        _jwt = jws.sign_compact(keys=[self.key])
-        return _jwt
+        return jose.sign(json.dumps(http_json).encode(), self.key, alg, headers={"typ": "pop"})
 
-    def verify(self, signature, **kwargs):
-        _jw = jws.factory(signature)
-        if not _jw:
+    def verify(self, signature: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            _header, _claims = jose.peek(signature)
+        except jose.JoseError as err:
+            raise ValidationError("Not a signed request") from err
+        if _claims is None:
             raise ValidationError("Not a signed request")
 
         try:
-            unpacked_req = _jw.verify_compact(signature, keys=[self.key])
-        except JWKESTException as err:
+            unpacked_req = json.loads(jose.verify(signature, [self.key]))
+        except (jose.JoseError, ValueError) as err:
             raise ValidationError("Could not verify signature") from err
 
-        _header = _jw.jwt.headers
         if "typ" not in _header or _header["typ"] != "pop":
             raise ValidationError("Incorrect JWS header 'typ', must be 'pop'")
 

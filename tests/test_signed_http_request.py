@@ -1,19 +1,20 @@
 # pylint: disable=missing-docstring
 import copy
 import json
+import os
 from collections import Counter
+from typing import Any
 
 import pytest
-from jwkest.jwk import SYMKey
-from jwkest.jws import JWS
-from jwkest.jwt import JWT
 
+from oic import jose
 from oic.extension.signed_http_req import SignedHttpRequest, ValidationError, get_hash_size, hash_value, serialize_dict
 
 ALG = "HS256"
-SIGN_KEY = SYMKey(key="a_key", alg=ALG)
+SIGN_KEY = jose.key_from_secret(b"a_key_that_is_long_enough_for_hs256")
+RSA_KEY_PATH = os.path.join(os.path.dirname(__file__), "data/keys/cert.key")
 
-DEFAULT_DATA = {
+DEFAULT_DATA: dict[str, Any] = {
     "key": SIGN_KEY,
     "method": "GET",
     "host": "host",
@@ -69,7 +70,7 @@ def test_verify_fail_wrong_key():
     shr = SignedHttpRequest(SIGN_KEY)
     result = shr.sign(alg=ALG, **DEFAULT_DATA)
     with pytest.raises(ValidationError):
-        rshr = SignedHttpRequest(SYMKey(key="wrong_key", alg="HS256"))
+        rshr = SignedHttpRequest(jose.key_from_secret(b"wrong_key_that_is_long_enough_hs256"))
         rshr.verify(signature=result, **DEFAULT_DATA)
 
 
@@ -146,15 +147,48 @@ def test_verify_fail_on_missing_body():
 def test_sign_specifies_jws_typ_pop():
     shr = SignedHttpRequest(SIGN_KEY)
     result = shr.sign(alg=ALG, body="abcdef")
-    assert JWT().unpack(result).headers["typ"] == "pop"
+    assert jose.peek(result)[0]["typ"] == "pop"
 
 
 def test_verify_reject_jws_wo_typ_pop():
     method = "GET"
 
-    signature_without_typ = JWS(json.dumps({"m": method}), alg=ALG).sign_compact([SIGN_KEY])
+    signature_without_typ = jose.sign(json.dumps({"m": method}).encode(), SIGN_KEY, ALG)
     shr = SignedHttpRequest(SIGN_KEY)
     with pytest.raises(ValidationError) as exc:
         shr.verify(signature_without_typ, method=method)
 
     assert "typ" in str(exc.value)
+
+
+def test_verify_rs256():
+    with open(RSA_KEY_PATH, "rb") as f:
+        key = jose.key_from_pem(f.read())
+    shr = SignedHttpRequest(key)
+    result = shr.sign(alg="RS256", time_stamp=12347456, **DEFAULT_DATA)
+
+    assert shr.verify(signature=result, **DEFAULT_DATA)["ts"] == 12347456
+
+
+def test_verify_rs256_with_public_key():
+    with open(RSA_KEY_PATH, "rb") as f:
+        key = jose.key_from_pem(f.read())
+    result = SignedHttpRequest(key).sign(alg="RS256", **DEFAULT_DATA)
+    public_key = jose.key_from_jwk(key.to_dict())
+
+    assert SignedHttpRequest(public_key).verify(signature=result, **DEFAULT_DATA)
+
+
+@pytest.mark.parametrize("signature", ["garbage", "a.b.c", "a.b.c.d.e"])
+def test_verify_reject_not_jws(signature):
+    with pytest.raises(ValidationError):
+        SignedHttpRequest(SIGN_KEY).verify(signature, method="GET")
+
+
+def test_verify_reject_jwe():
+    with open(RSA_KEY_PATH, "rb") as f:
+        key = jose.key_from_pem(f.read())
+    token = jose.encrypt(json.dumps({"m": "GET"}).encode(), key, "RSA-OAEP", "A128CBC-HS256")
+
+    with pytest.raises(ValidationError):
+        SignedHttpRequest(key).verify(token, method="GET")

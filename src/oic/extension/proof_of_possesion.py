@@ -3,8 +3,6 @@ import json
 import time
 from urllib.parse import parse_qs, parse_qsl
 
-from jwkest.jwk import keyrep
-
 from oic import jose
 from oic.extension.signed_http_req import SignedHttpRequest, ValidationError
 from oic.oauth2 import error_response
@@ -56,6 +54,8 @@ class PoPProvider(Provider):
         access_token = self._parse_access_token(request)
         shr = SignedHttpRequest(self._get_client_public_key(access_token))
         http_signature = self._parse_signature(request)
+        # A request without a body must not be verified against one
+        body = {"body": request["body"]} if "body" in request else {}
         try:
             shr.verify(
                 http_signature,
@@ -64,16 +64,16 @@ class PoPProvider(Provider):
                 path=request["path"],
                 query_params=request["query"],
                 headers=request["headers"],
-                body=request["body"],
                 strict_query_param_verification=True,
                 strict_headers_verification=False,
+                **body,
             )
         except ValidationError:
             return error_response("access_denied", descr="Could not verify proof of possession")
 
         return self._do_user_info(self.access_tokens[access_token], **kwargs)
 
-    def _get_client_public_key(self, access_token):
+    def _get_client_public_key(self, access_token: str) -> jose.Key:
         try:
             _, claims = jose.peek(access_token)
         except jose.JoseError:
@@ -83,8 +83,8 @@ class PoPProvider(Provider):
 
         data = json.loads(jose.verify(access_token, self.keyjar.keys("", include_inactive=True)))
         try:
-            return keyrep(data["cnf"]["jwk"])
-        except KeyError as err:
+            return jose.key_from_jwk(data["cnf"]["jwk"])
+        except (KeyError, jose.KeyFormatError) as err:
             raise NonPoPTokenError("Could not extract public key as JWK from access token") from err
 
     def parse_request(self, environ):
@@ -112,7 +112,7 @@ class PoPProvider(Provider):
         if "CONTENT_LENGTH" in environ:
             request["headers"]["Content-Length"] = environ["CONTENT_LENGTH"]
 
-        if environ["CONTENT_LENGTH"]:
+        if environ.get("CONTENT_LENGTH"):
             request["body"] = get_post(environ)
 
         return request
@@ -120,7 +120,7 @@ class PoPProvider(Provider):
     def _parse_access_token(self, request, **kwargs):
         if "access_token" in request["query"]:
             return request["query"]["access_token"]
-        elif "access_token" in request["body"]:
+        elif "access_token" in request.get("body", ""):
             return parse_qs(request["body"])["access_token"][0]
         elif "Authorization" in request["headers"] and request["headers"]["Authorization"]:
             auth_header = request["headers"]["Authorization"]

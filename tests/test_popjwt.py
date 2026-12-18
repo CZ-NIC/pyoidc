@@ -1,28 +1,15 @@
 import json
+import os
 
-from Cryptodome.PublicKey import RSA
-from jwkest.jwe import JWE
-from jwkest.jwk import KEYS, RSAKey
+import pytest
 
+from oic import jose
 from oic.extension.popjwt import PJWT, PopJWT
 
 __author__ = "roland"
 
-RSA_PRIVATE_KEY = """-----BEGIN RSA PRIVATE KEY-----
-MIICXAIBAAKBgQCIc+q8Y+q4qjw/SMMRzwyfJ7IvIQ7Q3WSE+x2Z61bwh4luI65H
-zARW3X9NkD8kHAh/Vxaz/wS86FXALTGygoKQ8ETOC7WNz/4g/z9VHowcZPO/jwdT
-zfo+2nK3Xg9qSAWF6x5jnSaFsuvcotcrxpke9gVCq+MkEDDzeKOAiHJnNwIDAQAB
-AoGANM43HyTDpycqHYt5AiFQTx87k4WFiErFJblQYUpz4K1y/86LGXnYjA03wLp7
-1OuMVktLm+iq2rhGxxI2U1CyWfgWnJHfvZgojjcUHd4fRm5U16fzCKgnl3ZtC0fG
-mxmpbq1f+h1nhgK4cNi6s3boz+GfdrdT5MvshRRT8z/zINECQQC41xgat9yRAHO2
-y9+fqrnOQlSL/uObm8NqmuKPiqJRsqBqGPYuDyeJlx1I3mxkCL7Q/WqmfjFlqIeB
-Zp4BnmyFAkEAvPwBzUFylaKLwUVcZmGXbHzo9G4oauRe6Vj+um7eXinz1D+X5ReJ
-BHa6Su+4xHOE9myEMZ6P80F+BnLuepH/iwJAMRbGywm7ZTMGiCx61k+kCvgotgla
-b1AdxOkfdFmwJBxZZ/P7JV5W9L6SQ3D2vlZoPt6efVsUSVhJrH8RRYLKdQJBALzG
-HiahkYvW6jMMzdeW9GLyAuDmiIj9xbDhrNEdnhIBZgZF37x/XeaPklb4TmAt5Esi
-6omGEdSzPufCNmVJITECQEDD6V9ojDly//wsTTPykgiXmLiETAH9Ff6I6Zp2g5d7
-VcNvzfoQ3BegXbYuJzSFanCWNk/2+9GPptlcdMbGjo4=
------END RSA PRIVATE KEY-----"""
+with open(os.path.join(os.path.dirname(__file__), "data/keys/cert.key"), "rb") as _f:
+    RSA_PRIVATE_KEY = _f.read()
 
 
 def _eq(l1, l2):
@@ -56,7 +43,12 @@ def test_pop_jwk():
     assert _eq(de_pjwt["cnf"]["jwk"].keys(), ["kty", "use", "crv", "x", "y"])
 
 
-rsa = RSA.importKey(RSA_PRIVATE_KEY)
+RSA_KEY = jose.key_from_jwk({**jose.key_from_pem(RSA_PRIVATE_KEY).to_dict(private=True), "kid": "some-key-id"})
+ENCRYPTION_KEYS = [RSA_KEY]
+
+
+def _encrypt(jwk: dict[str, str]) -> str:
+    return jose.encrypt(json.dumps(jwk).encode(), RSA_KEY, "RSA-OAEP", "A256CBC-HS512")
 
 
 def test_pop_jwe():
@@ -66,9 +58,7 @@ def test_pop_jwe():
         "k": "ZoRSOrFzN_FzUA5XKMYoVHyzff5oRJxl-IXRtztJ6uE",
     }
 
-    encryption_keys = [RSAKey(use="enc", key=rsa, kid="some-key-id")]
-    jwe = JWE(json.dumps(jwk), alg="RSA-OAEP", enc="A256CBC-HS512")
-    _jwe = jwe.encrypt(keys=encryption_keys, kid="some-key-id")
+    _jwe = _encrypt(jwk)
 
     jwt = {
         "iss": "https://server.example.com",
@@ -85,10 +75,10 @@ def test_pop_jwe():
     assert _eq(de_pjwt.keys(), ["iss", "aud", "exp", "cnf"])
     assert list(de_pjwt["cnf"].keys()) == ["jwe"]
     _jwe = de_pjwt["cnf"]["jwe"]
-    msg = jwe.decrypt(_jwe, encryption_keys)
+    msg = jose.decrypt(_jwe, ENCRYPTION_KEYS)
     assert msg
 
-    assert json.loads(msg.decode("utf8")) == jwk
+    assert json.loads(msg) == jwk
 
 
 def test_pop_kid():
@@ -164,11 +154,7 @@ def test_pjwt_with_jwe():
         "k": "ZoRSOrFzN_FzUA5XKMYoVHyzff5oRJxl-IXRtztJ6uE",
     }
 
-    encryption_keys = [RSAKey(use="enc", key=rsa, kid="some-key-id")]
-    jwe = JWE(json.dumps(jwk), alg="RSA-OAEP", enc="A256CBC-HS512")
-    _jwe = jwe.encrypt(keys=encryption_keys, kid="some-key-id")
-
-    pjwt = pj.pack_jwe(jwe=_jwe)
+    pjwt = pj.pack_jwe(jwe=_encrypt(jwk))
 
     s = pjwt.to_json()
 
@@ -176,24 +162,18 @@ def test_pjwt_with_jwe():
     assert _eq(de_pjwt.keys(), ["iss", "aud", "exp", "cnf", "sub", "iat"])
     assert list(de_pjwt["cnf"].keys()) == ["jwe"]
     _jwe = de_pjwt["cnf"]["jwe"]
-    msg = jwe.decrypt(_jwe, encryption_keys)
+    msg = jose.decrypt(_jwe, ENCRYPTION_KEYS)
     assert msg
 
-    assert json.loads(msg.decode("utf8")) == jwk
+    assert json.loads(msg) == jwk
 
 
 def test_pjwt_with_jwe_jwk():
-    keys = KEYS()
-    keys.append(RSAKey(use="enc", key=rsa, kid="some-key-id"))
-
-    jwe = JWE(alg="RSA-OAEP", enc="A256CBC-HS512")
-
     pj = PopJWT(
         "https://server.example.com",
         "https://client.example.org",
         sub="12345678",
-        jwe=jwe,
-        keys=keys,
+        keys=ENCRYPTION_KEYS,
     )
 
     jwk = {
@@ -210,10 +190,25 @@ def test_pjwt_with_jwe_jwk():
     assert _eq(de_pjwt.keys(), ["iss", "aud", "exp", "cnf", "sub", "iat"])
     assert list(de_pjwt["cnf"].keys()) == ["jwe"]
     _jwe = de_pjwt["cnf"]["jwe"]
-    msg = jwe.decrypt(_jwe, keys.keys())
+    assert jose.peek(_jwe)[0]["kid"] == "some-key-id"
+    msg = jose.decrypt(_jwe, ENCRYPTION_KEYS)
     assert msg
 
-    assert json.loads(msg.decode("utf8")) == jwk
+    assert json.loads(msg) == jwk
+
+
+def test_pjwt_with_jwe_jwk_unknown_kid():
+    pj = PopJWT("https://server.example.com", "https://client.example.org", keys=ENCRYPTION_KEYS)
+
+    with pytest.raises(jose.KeyNotFound):
+        pj.pack_jwe(jwk={"kty": "oct", "k": "ZoRSOrFzN_FzUA5XKMYoVHyzff5oRJxl-IXRtztJ6uE"}, kid="unknown")
+
+
+def test_pjwt_with_jwe_jwk_no_keys():
+    pj = PopJWT("https://server.example.com", "https://client.example.org")
+
+    with pytest.raises(jose.KeyNotFound):
+        pj.pack_jwe(jwk={"kty": "oct", "k": "ZoRSOrFzN_FzUA5XKMYoVHyzff5oRJxl-IXRtztJ6uE"})
 
 
 def test_pjwt_with_kid():
@@ -254,9 +249,6 @@ def test_pjwt_unpack_jwk():
 
 
 def test_pjwt_unpack_jwe():
-    keys = KEYS()
-    keys.append(RSAKey(use="enc", key=rsa, kid="some-key-id"))
-
     pj = PopJWT("https://server.example.com", "https://client.example.org", sub="12345678")
 
     jwk = {
@@ -265,16 +257,20 @@ def test_pjwt_unpack_jwe():
         "k": "ZoRSOrFzN_FzUA5XKMYoVHyzff5oRJxl-IXRtztJ6uE",
     }
 
-    jwe = JWE(json.dumps(jwk), alg="RSA-OAEP", enc="A256CBC-HS512")
-    _jwe = jwe.encrypt(keys=keys.keys(), kid="some-key-id")
-
-    pjwt = pj.pack_jwe(jwe=_jwe)
+    pjwt = pj.pack_jwe(jwe=_encrypt(jwk))
 
     s = pjwt.to_json()
 
-    _jwt = PopJWT(jwe=jwe, keys=keys).unpack(s)
+    _jwt = PopJWT(keys=ENCRYPTION_KEYS).unpack(s)
 
     assert _eq(_jwt.keys(), ["iss", "aud", "exp", "cnf", "sub", "iat"])
     assert _eq(_jwt["cnf"].keys(), ["jwk", "jwe"])
 
     assert _jwt["cnf"]["jwk"] == jwk
+
+
+def test_pjwt_unpack_jwe_without_keys():
+    pjwt = PopJWT().pack_jwe(jwe=_encrypt({"kty": "oct", "k": "ZoRSOrFzN_FzUA5XKMYoVHyzff5oRJxl-IXRtztJ6uE"}))
+
+    with pytest.raises(jose.KeyNotFound):
+        PopJWT().unpack(pjwt.to_json())

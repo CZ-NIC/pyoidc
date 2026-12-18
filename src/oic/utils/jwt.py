@@ -20,6 +20,8 @@ class JWT:
         encrypt=False,
         enc_enc="A128CBC-HS256",
         enc_alg="RSA-OAEP",
+        allow_rsa1_5: bool = False,
+        allow_none: bool = False,
     ):
         self.iss = iss
         self.lifetime = lifetime
@@ -29,13 +31,15 @@ class JWT:
         self.encrypt = encrypt
         self.enc_alg = enc_alg
         self.enc_enc = enc_enc
+        self.allow_rsa1_5 = allow_rsa1_5
+        self.allow_none = allow_none
 
     def _encrypt(self, payload: str, cty="JWT") -> str:
         key = jose.select_key(self.keyjar.keys(""), self.enc_alg, "encrypt")
         if key is None:
             raise jose.KeyNotFound("No encryption key for alg={}".format(self.enc_alg))
         headers = {"cty": cty} if cty else None
-        return jose.encrypt(payload.encode(), key, self.enc_alg, self.enc_enc, headers)
+        return jose.encrypt(payload.encode(), key, self.enc_alg, self.enc_enc, headers, self.allow_rsa1_5)
 
     def pack_init(self):
         argv = {"iss": self.iss, "iat": utc_time_sans_frac()}
@@ -88,7 +92,9 @@ class JWT:
 
     def _verify(self, token: str, claims: dict[str, Any]) -> dict[str, Any]:
         owner = "" if claims["iss"] == self.iss else claims["iss"]
-        return json.loads(jose.verify(token, self.keyjar.keys(owner, include_inactive=True)))
+        return json.loads(
+            jose.verify(token, self.keyjar.keys(owner, include_inactive=True), allow_none=self.allow_none)
+        )
 
     def unpack(self, token):
         if not token:
@@ -96,7 +102,9 @@ class JWT:
 
         claims = _claims(token)
         if claims is None:
-            token = jose.decrypt(token, self.keyjar.keys("", include_inactive=True)).decode()
+            token = jose.decrypt(
+                token, self.keyjar.keys("", include_inactive=True), allow_rsa1_5=self.allow_rsa1_5
+            ).decode()
             claims = _claims(token)
             if claims is None:
                 raise KeyError("Not a signed JWT")

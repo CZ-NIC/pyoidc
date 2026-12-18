@@ -1,12 +1,12 @@
 """PKCE (RFC 7636) with the Consumer classes: begin() sends the code_challenge, complete() the code_verifier."""
 
+import base64
 import copy
 import hashlib
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import responses
-from jwkest import b64e
 
 from oic.oauth2.consumer import Consumer as OauthConsumer
 from oic.oic.consumer import Consumer as OicConsumer
@@ -44,7 +44,7 @@ def _saved_verifiers(session_db):
 
 
 def _s256(verifier):
-    return b64e(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 def _query(url):

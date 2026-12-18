@@ -1,12 +1,12 @@
 """PKCE (RFC 7636) on the client side: a client that sends a code_challenge must send the matching code_verifier."""
 
+import base64
 import hashlib
 from collections.abc import MutableMapping
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import responses
-from jwkest import b64e
 from pydantic import ValidationError
 
 from oic import unreserved
@@ -104,7 +104,7 @@ class VerifierStore(MutableMapping):
 
 
 def _s256(verifier):
-    return b64e(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
 def test_authorization_request_sends_code_challenge(client):

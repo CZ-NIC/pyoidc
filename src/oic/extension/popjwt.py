@@ -1,5 +1,9 @@
 import json
+from collections.abc import Sequence
+from typing import Any
 
+from oic import jose
+from oic.oauth2.message import Message
 from oic.oic.message import REQUIRED_MESSAGE, JasonWebToken
 from oic.utils.time_util import utc_time_sans_frac
 
@@ -12,7 +16,17 @@ class PJWT(JasonWebToken):
 
 
 class PopJWT:
-    def __init__(self, iss="", aud="", lifetime=3600, in_a_while=0, sub="", jwe=None, keys=None):
+    def __init__(
+        self,
+        iss: str = "",
+        aud: str = "",
+        lifetime: int = 3600,
+        in_a_while: int = 0,
+        sub: str = "",
+        keys: Sequence[jose.Key] | None = None,
+        enc_alg: str = "RSA-OAEP",
+        enc_enc: str = "A256CBC-HS512",
+    ) -> None:
         """Initialize the class.
 
         :param iss: issuer
@@ -20,16 +34,18 @@ class PopJWT:
         :param lifetime: the JWT expires at now + lifetime
         :param in_a_while: this JWT should not be used before now + in_a_while
         :param sub: Subject identifier
-        :param jwe: A jwkest.jwe.JWE instance
-        :param keys: A jwkest.jwk.KEYS instance
+        :param keys: Keys used to encrypt and decrypt the JWK
+        :param enc_alg: JWE key management algorithm
+        :param enc_enc: JWE content encryption algorithm
         """
         self.iss = iss
         self.aud = aud
         self.lifetime = lifetime
         self.in_a_while = in_a_while
         self.sub = sub
-        self.jwe = jwe
-        self.keys = keys
+        self.keys: Sequence[jose.Key] = keys or []
+        self.enc_alg = enc_alg
+        self.enc_enc = enc_enc
 
     def _init_jwt(self):
         kwargs = {}
@@ -57,7 +73,7 @@ class PopJWT:
         pjwt["cnf"] = {"jwk": jwk}
         return pjwt
 
-    def pack_jwe(self, jwe=None, jwk=None, kid=""):
+    def pack_jwe(self, jwe: str | None = None, jwk: dict[str, Any] | None = None, kid: str = "") -> PJWT:
         """Pack JWE.
 
         :param jwe: An encrypted JWT
@@ -70,8 +86,11 @@ class PopJWT:
         if jwe:
             pjwt["cnf"] = {"jwe": jwe}
         elif jwk:
-            self.jwe.msg = json.dumps(jwk)
-            pjwt["cnf"] = {"jwe": self.jwe.encrypt(keys=self.keys.keys(), kid=kid)}
+            keys = [key for key in self.keys if key.kid == kid] if kid else self.keys
+            key = jose.select_key(keys, self.enc_alg, "encrypt")
+            if key is None:
+                raise jose.KeyNotFound("No encryption key for alg={} kid={}".format(self.enc_alg, kid))
+            pjwt["cnf"] = {"jwe": jose.encrypt(json.dumps(jwk).encode(), key, self.enc_alg, self.enc_enc)}
         return pjwt
 
     def pack_kid(self, kid):
@@ -79,11 +98,10 @@ class PopJWT:
         pjwt["cnf"] = {"kid": kid}
         return pjwt
 
-    def unpack(self, jwt, jwe=None):
+    def unpack(self, jwt: str) -> Message:
         """Unpack object.
 
         :param jwt: A json encoded POP JWT
-        :param jwe: A jwkest.jwe.JWE instance to use when decrypting
         :return:
         """
         _pjwt = PJWT().from_json(jwt)
@@ -93,10 +111,7 @@ class PopJWT:
         except KeyError:
             pass
         else:
-            if not jwe:
-                jwe = self.jwe
-
-            msg = jwe.decrypt(_jwe, self.keys.keys())
-            _pjwt["cnf"]["jwk"] = json.loads(msg.decode("utf8"))
+            msg = jose.decrypt(_jwe, self.keys)
+            _pjwt["cnf"]["jwk"] = json.loads(msg)
 
         return _pjwt

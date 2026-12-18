@@ -1,8 +1,8 @@
 from urllib.parse import urlparse
 
+from oic import jose
 from oic.oauth2.message import REQUIRED_LIST_OF_STRINGS, SINGLE_REQUIRED_STRING
 from oic.oic.message import SINGLE_REQUIRED_INT, JasonWebToken
-from oic.utils.keyio import KeyBundle
 
 __author__ = "roland"
 
@@ -64,7 +64,7 @@ class HeartSoftwareStatement(JasonWebToken):
                 raise SyntaxError('"keys" parameter missing') from err
             else:
                 # will raise an exception if syntax error
-                KeyBundle(_keys)
+                jose.keys_from_jwks({"keys": _keys})
         for param in ["jwks_uri", "client_uri"]:
             verify_url(self[param])
 
