@@ -46,7 +46,7 @@ class TestGetClientID:
 
     def test_basic_authn_client_ok(self):
         authn = "Basic " + b64encode(b"number5:drickyoughurt").decode()
-        assert get_client_id(self.cdb, AuthorizationRequest(), authn)
+        assert get_client_id(self.cdb, AuthorizationRequest(), authn) == "number5"
 
     def test_basic_authn_client_missing(self):
         authn = "Basic " + b64encode(b"missing:drickyoughurt").decode()

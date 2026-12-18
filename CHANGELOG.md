@@ -41,6 +41,7 @@ The format is based on the [KeepAChangeLog] project.
 - [#923]: Decrypted JWE content is no longer logged at debug level
 - [#924]: `PopJWT` and `SignedHttpRequest` take `oic.jose.Key` instances; `PopJWT` no longer takes `jwe`
 - [#924]: `PoPClient` rejects RSA key sizes below 2048 bits with `ValueError`
+- [#924]: `get_client_id` no longer retries HTTP Basic client ids as `bytes` keys of the client database; it always returns a `str`
 
 ### Fixed
 - [#923]: `oic.extension.provider.Provider` registers a client without a `client_secret` instead of failing
