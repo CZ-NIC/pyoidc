@@ -39,7 +39,7 @@ The format is based on the [KeepAChangeLog] project.
 - [#923]: `Message.get_verify_keys` no longer takes the `jwt` argument and its `opponent_id`, `no_kid_issuer` and `trusting` options are keyword-only parameters; `Message.to_jwe` and `Message.from_jwe` take lists of `oic.jose.Key` instead of dicts keyed by key type
 - [#923]: `KeyStore.keys` takes a `kid` filter, replacing `KeyStore.key_by_kid`, so a subclass backed by a kid-indexed store can look keys up directly
 - [#923]: Decrypted JWE content is no longer logged at debug level
-- [#xxx]: `oic.utils.aes` uses `cryptography` instead of pycryptodomex; encrypted cookies and `SymKeyAuthn` messages
+- [#925]: `oic.utils.aes` uses `cryptography` instead of pycryptodomex; encrypted cookies and `SymKeyAuthn` messages
   stay compatible. `build_cipher` returns a `cryptography` `Cipher`, and `AEAD` supports only AES-SIV (`MODE_SIV`),
   other modes raise `AESError`
 
@@ -56,7 +56,7 @@ The format is based on the [KeepAChangeLog] project.
 [#921]: https://github.com/CZ-NIC/pyoidc/pull/921
 [#922]: https://github.com/CZ-NIC/pyoidc/pull/922
 [#923]: https://github.com/CZ-NIC/pyoidc/pull/923
-[#xxx]: https://github.com/CZ-NIC/pyoidc/pull/xxx
+[#925]: https://github.com/CZ-NIC/pyoidc/pull/925
 
 ## 1.8.1 2026-12-07
 

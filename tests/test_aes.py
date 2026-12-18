@@ -14,8 +14,8 @@ def test_encrypt_decrypt():
     txt = decrypt(key_, encrypted_msg, iv_)
     assert txt == msg_
 
-    encrypted_msg = encrypt(key_, msg_, 0)
-    txt = decrypt(key_, encrypted_msg, 0)
+    encrypted_msg = encrypt(key_, msg_, None)
+    txt = decrypt(key_, encrypted_msg, None)
     assert txt == msg_
 
 
@@ -111,6 +111,12 @@ def test_encrypt_compatible_with_pycryptodomex(alg, expected):
     iv = bytes(range(16))
     encrypted = encrypt(b"1234523451234545", "ToBeOrNotTobe W.S.", iv, alg=alg, b64enc=False)
     assert encrypted == iv + bytes.fromhex(expected)
+
+
+def test_encrypt_decrypt_non_ascii():
+    key_ = b"1234523451234545"
+    msg_ = "Grüße, Jürgen"  # more bytes than characters
+    assert decrypt(key_, encrypt(key_, msg_)) == msg_
 
 
 def test_encrypt_unsupported_mode():
