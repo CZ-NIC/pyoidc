@@ -1,7 +1,7 @@
 alabaster==0.7.16
 autodoc-pydantic==2.0.1
 Babel==2.14.0
-docutils==0.20.1
+docutils==0.23.1
 imagesize==1.4.1
 Jinja2==3.1.6
 pydantic==2.6.2
